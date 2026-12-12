@@ -18,6 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from vllm.logger import init_logger
+from vllm.sm70_profiles.auto_profile import (
+    kv_connector_blocking_qsa_host_kv,
+    kv_transfer_connector,
+)
 from vllm.sm70_profiles.hardware import (
     HardwareSnapshot,
     probe_hardware,
@@ -38,6 +42,8 @@ _CPU_RESIDENT_WEIGHT_MARKERS = (
     "ngram_embedding",
 )
 
+_SIMPLE_CPU_OFFLOAD_CONNECTOR = "SimpleCPUOffloadConnector"
+
 
 @dataclass
 class AdmissionIssue:
@@ -57,6 +63,8 @@ class SM70AdmissionReport:
     min_gpu_free_vram_gib: float = 0.0
     min_gpu_total_vram_gib: float = 0.0
     estimated_host_ram_gib: float = 0.0
+    # Share of estimated_host_ram_gib pinned by the SimpleCPUOffloadConnector tier.
+    estimated_cpu_kv_tier_gib: float = 0.0
     host_available_ram_gib: float = 0.0
     host_usable_ram_gib: float = 0.0
     swap_excluded_gib: float = 0.0
@@ -146,13 +154,73 @@ def _collect_process_ancestry_pids() -> set[int]:
     return pids
 
 
+def _qsa_host_kv_will_allocate(engine_args: Any) -> bool:
+    """Whether QSA host KV is requested and no KV connector keeps it inactive.
+
+    ``kernel_config.qsa_host_kv`` alone does not allocate anything:
+    resolve_qsa_host_kv() refuses host storage with a KV connector or
+    kv_offloading_size, and then neither the pinned host pool nor its GPU hot
+    cache exists.
+    """
+    kc = getattr(engine_args, "kernel_config", None)
+    return bool(
+        kc is not None
+        and getattr(kc, "qsa_host_kv", False)
+        and kv_connector_blocking_qsa_host_kv(engine_args) is None
+    )
+
+
+def _estimate_simple_cpu_tier_bytes(
+    engine_args: Any,
+    world_size: int,
+    local_engines: int,
+) -> int:
+    """Host bytes the SimpleCPUOffloadConnector tier pins on this host.
+
+    The tier is cudaHostRegister'd memory of every rank: it can be neither
+    swapped nor reclaimed while the server runs. Raises ``ValueError`` for a
+    tier size the connector itself refuses.
+    """
+    connector, extra = kv_transfer_connector(engine_args)
+    offloading_size = getattr(engine_args, "kv_offloading_size", None)
+    if offloading_size is not None:
+        # VllmConfig._post_init_kv_transfer_config(): the native backend picks
+        # this connector only with VLLM_USE_SIMPLE_KV_OFFLOAD and hands the
+        # size over as cpu_bytes_to_use.
+        from vllm import envs
+
+        backend = getattr(engine_args, "kv_offloading_backend", "native")
+        if backend != "native" or not envs.VLLM_USE_SIMPLE_KV_OFFLOAD:
+            return 0
+        connector = _SIMPLE_CPU_OFFLOAD_CONNECTOR
+        extra = {**extra, "cpu_bytes_to_use": offloading_size * _GIB}
+    if connector != _SIMPLE_CPU_OFFLOAD_CONNECTOR:
+        return 0
+    # The connector does not allocate the tier without prefix caching; unset
+    # (None) resolves to enabled later.
+    if getattr(engine_args, "enable_prefix_caching", None) is False:
+        return 0
+    from vllm.v1.simple_kv_offload.options import parse_options
+
+    # Only the size keys: the connector validates the rest when it starts.
+    options = parse_options(
+        {
+            key: extra[key]
+            for key in ("cpu_bytes_to_use", "cpu_bytes_to_use_per_rank")
+            if key in extra
+        }
+    )
+    world_size = max(1, world_size)
+    return options.cpu_bytes_per_rank(world_size) * world_size * max(1, local_engines)
+
+
 def _estimate_qsa_host_kv_bytes(
     model_config: Any,
     engine_args: Any,
     tp: int,
 ) -> int:
     kc = getattr(engine_args, "kernel_config", None)
-    if kc is None or not getattr(kc, "qsa_host_kv", False):
+    if kc is None or not _qsa_host_kv_will_allocate(engine_args):
         return 0
     text = getattr(model_config, "hf_text_config", None)
     layer_types = getattr(text, "layer_types", None) or []
@@ -205,6 +273,11 @@ def format_admission_message(report: SM70AdmissionReport) -> str:
             f"(usable after OS reserve={report.host_usable_ram_gib:.1f} GiB)"
         ),
     ]
+    if report.estimated_cpu_kv_tier_gib > 0:
+        lines.append(
+            f"CPU KV tier ({_SIMPLE_CPU_OFFLOAD_CONNECTOR}, pinned): "
+            f"{report.estimated_cpu_kv_tier_gib:.1f} GiB of the host RAM estimate"
+        )
     for issue in report.issues:
         prefix = f"[{issue.severity.upper()}:{issue.code}]"
         lines.append(f"  {prefix} {issue.message}")
@@ -341,7 +414,7 @@ def run_sm70_preflight_admission(
     enforce_eager = bool(getattr(engine_args, "enforce_eager", False))
     runtime_floor_gib = 1.6 if enforce_eager else 2.2
     # Add post-KV HostQSAKV GPU hot cache + staging overhead when QSA host KV is active.
-    if kc is not None and bool(getattr(kc, "qsa_host_kv", False)):
+    if _qsa_host_kv_will_allocate(engine_args):
         text = getattr(model_config, "hf_text_config", None)
         layer_types = getattr(text, "layer_types", None) or []
         n_qsa_layers = sum(1 for lt in layer_types if lt == "full_attention") or max(
@@ -497,6 +570,27 @@ def run_sm70_preflight_admission(
     # 5. Host Physical RAM check (strictly excluding swap!).
     worker_rss_gib = 1.4 * requested_gpus + 1.0
     qsa_host_kv_gib = _estimate_qsa_host_kv_bytes(model_config, engine_args, tp) / _GIB
+    cpu_kv_tier_gib = 0.0
+    try:
+        cpu_kv_tier_gib = (
+            _estimate_simple_cpu_tier_bytes(engine_args, tp * pp, dp_local) / _GIB
+        )
+    except ValueError as exc:
+        report.issues.append(
+            AdmissionIssue(
+                severity="warn",
+                code="invalid_cpu_kv_tier_size",
+                message=(
+                    f"The {_SIMPLE_CPU_OFFLOAD_CONNECTOR} tier is not counted in "
+                    f"the host RAM estimate: {exc}"
+                ),
+                suggestion=(
+                    "Fix kv_connector_extra_config; the connector refuses this "
+                    "value when the engine starts."
+                ),
+            )
+        )
+    report.estimated_cpu_kv_tier_gib = round(cpu_kv_tier_gib, 2)
     ple_offload_mode = (
         str(getattr(engine_args, "ple_offload", "auto") or "auto").strip().lower()
     )
@@ -537,6 +631,8 @@ def run_sm70_preflight_admission(
             # physical RAM (cgroup- and RLIMIT_MEMLOCK-aware) safely holds the
             # full table alongside worker RSS; otherwise it automatically falls
             # back to disk-mmap (~1.5 GiB row cache, 0 GiB VRAM).
+            # The raw flag on purpose: platforms/runtime_defaults.py keeps
+            # auto PLE on disk for it, whether or not host KV becomes active.
             host_kv_active = bool(kc is not None and getattr(kc, "qsa_host_kv", False))
             worker_headroom_gib = max(16.0, 3.0 * tp + 6.0)
             fits_in_snapshot = (
@@ -551,7 +647,9 @@ def run_sm70_preflight_admission(
             ple_row_cache_gib = row_cache_gib
         else:
             ple_row_cache_gib = full_ple_gib
-    est_host_ram_gib = worker_rss_gib + qsa_host_kv_gib + ple_row_cache_gib
+    est_host_ram_gib = (
+        worker_rss_gib + qsa_host_kv_gib + ple_row_cache_gib + cpu_kv_tier_gib
+    )
     report.estimated_host_ram_gib = round(est_host_ram_gib, 2)
 
     if hw.host_memory.effective_available_bytes > 0:
@@ -565,6 +663,11 @@ def run_sm70_preflight_admission(
                     "kernel_config.qsa_host_kv_history_blocks."
                 )
             )
+            if cpu_kv_tier_gib > 0:
+                host_ram_suggestion += (
+                    " Or lower the CPU KV tier "
+                    "(kv_connector_extra_config.cpu_bytes_to_use)."
+                )
             report.issues.append(
                 AdmissionIssue(
                     severity="reject",
@@ -574,7 +677,8 @@ def run_sm70_preflight_admission(
                         f"{est_host_ram_gib:.1f} GiB "
                         f"(workers={worker_rss_gib:.1f}, "
                         f"QSA_host_KV={qsa_host_kv_gib:.1f}, "
-                        f"PLE_cache={ple_row_cache_gib:.1f}), exceeding physical "
+                        f"PLE_cache={ple_row_cache_gib:.1f}, "
+                        f"CPU_KV_tier={cpu_kv_tier_gib:.1f}), exceeding physical "
                         f"available RAM {hw.host_memory.available_gib:.1f} GiB "
                         f"(swap {report.swap_excluded_gib:.1f} GiB is excluded)."
                     ),
@@ -594,6 +698,10 @@ def run_sm70_preflight_admission(
                     ),
                     suggestion=(
                         "Monitor RSS or reduce qsa_host_kv_history_blocks "
+                        "if memory pressure rises."
+                        if cpu_kv_tier_gib <= 0
+                        else "Monitor RSS or lower the CPU KV tier "
+                        "(kv_connector_extra_config.cpu_bytes_to_use) "
                         "if memory pressure rises."
                     ),
                 )
@@ -636,13 +744,20 @@ def run_sm70_preflight_admission(
     elif has_warn:
         logger.warning("\n%s", format_admission_message(report))
     else:
+        cpu_kv_tier_note = (
+            f" incl. {report.estimated_cpu_kv_tier_gib:.1f} GiB CPU KV tier"
+            if report.estimated_cpu_kv_tier_gib > 0
+            else ""
+        )
         logger.info_once(
             "SM70 preflight admission OK: est %.1f GiB/rank VRAM (free %.1f/%.1f GiB), "
-            "est %.1f GiB physical RAM (avail %.1f GiB, swap excluded), topology=%s.",
+            "est %.1f GiB physical RAM%s (avail %.1f GiB, swap excluded), "
+            "topology=%s.",
             report.estimated_total_vram_per_rank_gib,
             report.min_gpu_free_vram_gib,
             report.min_gpu_total_vram_gib,
             report.estimated_host_ram_gib,
+            cpu_kv_tier_note,
             report.host_available_ram_gib,
             report.interconnect,
         )

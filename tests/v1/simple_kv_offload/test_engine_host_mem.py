@@ -34,12 +34,23 @@ def _vllm_config(
         )
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
-        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
+        # EngineCore.__init__ logs these before it reaches the check.
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            model="/models/dummy", dtype="float16", max_model_len=262144
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=enable_prefix_caching, cache_dtype="float16"
+        ),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True),
         parallel_config=SimpleNamespace(
             world_size=world_size,
             local_world_size=(
                 world_size if local_world_size is None else local_world_size
             ),
+            tensor_parallel_size=world_size,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
             data_parallel_rank_local=0,
         ),
     )
@@ -47,14 +58,19 @@ def _vllm_config(
 
 @pytest.fixture
 def mem_available(monkeypatch):
-    """Set MemAvailable seen by the host memory checks (None = unknown)."""
-    state: dict[str, Any] = {"bytes": None, "reads": 0}
+    """Set MemAvailable seen by the host memory checks (None = unknown), and
+    the headroom below a cgroup memory limit (None = no limit; the limit of
+    the machine running the tests must not leak in)."""
+    state: dict[str, Any] = {"bytes": None, "reads": 0, "cgroup_bytes": None}
 
     def read() -> int | None:
         state["reads"] += 1
         return state["bytes"]
 
     monkeypatch.setattr(host_mem, "read_mem_available_bytes", read)
+    monkeypatch.setattr(
+        host_mem, "read_cgroup_headroom_bytes", lambda: state["cgroup_bytes"]
+    )
     return state
 
 
@@ -102,6 +118,23 @@ def test_charges_only_the_ranks_on_this_node(mem_available) -> None:
     mem_available["bytes"] = 46 * GiB
     with pytest.raises(ValueError):
         _check_simple_cpu_offload_host_mem(vllm_config)
+
+
+def test_refuses_when_the_cgroup_limit_leaves_too_little(mem_available) -> None:
+    # The host has room (120 GiB MemAvailable), the container does not:
+    # 46 GiB below its memory limit - 32 GiB tier < 15 GiB.
+    mem_available["bytes"] = 120 * GiB
+    mem_available["cgroup_bytes"] = 46 * GiB
+    with pytest.raises(ValueError, match=r"14\.00 GiB .*cgroup memory limit"):
+        _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
+    # A limit that leaves more than MemAvailable does not relax the check.
+    mem_available["bytes"] = 46 * GiB
+    mem_available["cgroup_bytes"] = 120 * GiB
+    with pytest.raises(ValueError, match=r"14\.00 GiB MemAvailable, below"):
+        _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
+    mem_available["bytes"] = 120 * GiB
+    mem_available["cgroup_bytes"] = 47 * GiB
+    _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
 
 
 def test_unknown_mem_available_is_not_fatal(mem_available) -> None:
