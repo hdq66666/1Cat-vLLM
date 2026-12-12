@@ -34,12 +34,23 @@ def _vllm_config(
         )
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
-        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
+        # EngineCore.__init__ logs these before it reaches the check.
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            model="/models/dummy", dtype="float16", max_model_len=262144
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=enable_prefix_caching, cache_dtype="float16"
+        ),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True),
         parallel_config=SimpleNamespace(
             world_size=world_size,
             local_world_size=(
                 world_size if local_world_size is None else local_world_size
             ),
+            tensor_parallel_size=world_size,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
             data_parallel_rank_local=0,
         ),
     )
