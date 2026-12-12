@@ -1697,28 +1697,67 @@ The four-launch M2..8 MoE decode (`router + shared_up -> select + plan -> w13
 -> w2 + shared_down`) reads an FP16 pack of the shared gate/up weights, so a
 checkpoint whose shared expert is compressed-tensors channel-FP8 keeps the
 unfused path. `kernel_config.layer_execution.fused_moe_decode_fp8_shared`
-(typed only, default off, hashed only while true) lets such a block hand over
-instead: router logits and the shared activation `RN16(silu32(G) * U)` come
-from the same `mlp.gate` and QPN8 gated-pair calls the unfused path makes,
-then the existing select+plan, W13 and W2+shared-down launches run. That is
-five launches where the FP16-pack path has four, with no packed copy, no new
-FP16 image of weight times scale, and no change to compiled code. Router
-logits and the shared activation are bit-identical to the unfused path by
-construction. Top-10 ids and weights are identical only because admission
-requires the exact router policy and the native `top10_batch` library; W13 and
-the routed W2 reduction are expected to be identical because the same kernels
-and split rule run, which a GPU run must confirm. The shared down projection,
-the shared gate and the final add are computed by the fused W2 kernel in a
-different FP32 summation order, with `expf` where today's gate uses `__expf`:
-per element `|d_out| <= |d_down| * gate + |down| * |d_gate| + 2 ulp16`, where
-`|d_down|` is at most about `2 * 160 * 2^-24 * sum|a * w|` plus one FP16 ulp
-and the gate logit differs by at most about `2 * 2560 * 2^-24 * sum|x * g|`
-plus one ulp. This is a bounded difference: it is not lossless and not
-bit-identical end to end, and over 48 layers it can flip near-tie tokens and
-change MTP acceptance. Admission is decided once at load time from static
-facts and logs one reason per rejected layer; a rejected or unstamped layer
-makes exactly the calls it made before. Nothing here has been executed on a
-GPU, the gain over the unfused path is unmeasured (its shared expert may
-already overlap on the auxiliary stream), and the switch stays off until
-`tests/kernels/test_sm70_fused_decode_fp8_shared.py` and a paired quality run
-pass.
+(typed only, default off, hashed whenever true) lets such a block hand over
+instead. It adds no packed copy, no FP16 image of weight times scale and no
+compiled code.
+
+**What the unfused path runs at M=5 (read from the code, 4x V100 TP4
+production flags).** Every block is an internal-router block: the FusedMoE
+runner owns `mlp.gate`. `shared_expert_gate` is not passed to it when the
+block has a shared expert, so the runner does not fuse the two gate weights
+and its logits are `gate(x)`. On the current stream it issues six launches:
+the batch router, `top10_batch` (which at M<=8 is
+`select_and_plan_m8_kernel<false>`), the route plan, grouped W13, grouped
+batch-reduce W2 and the final FP16 `routed + shared`. The shared expert runs
+on the auxiliary stream (`shared_moe_overlap`), forked before the router:
+the QPN8 gated pair, `F.linear` on the down projection the loader unpacked
+to FP16, and the exact shared gate. That is three operator calls; the cuBLAS
+one was not read and may issue more than one kernel.
+
+**What the handoff runs.** It starts at the runner's own stream sync and
+launches the same QPN8 gate/up call on the stream the unfused shared expert
+uses, so on the auxiliary stream here and inline when overlap is off. On the
+current stream it calls the same gate module, then
+`nvfp4_select_and_plan_sm70_out` (`select_and_plan_m8_kernel<true>`), the
+preplanned W13, joins the auxiliary stream, and runs W2 + shared down. That
+is four launches on the current stream and one on the auxiliary stream,
+against six and at least three.
+
+**Numerics.** Router logits and the shared activation `RN16(silu32(G) * U)`
+come from the calls the unfused path makes, with the same operand: they are
+bit-identical by construction. The top-10 ids and weights come from the same
+kernel template on the same logits; only the route plan is appended. W13 is
+the same kernel without its plan launch. The routed half of W2 uses the same
+per-group HMMA and the same ordered FP32 top-k reduction on 27 warps instead
+of 32. The shared down projection, the shared gate and the final add are
+computed by the fused W2 kernel in a different FP32 summation order, with
+`expf` where today's gate uses `__expf`. Per element
+`|d_out| <= |d_down| * gate + |down| * |d_gate| + 2 ulp16`. The two inner
+terms are estimates, not hard bounds: with FP32 unit roundoff `u = 2^-24`,
+`|d_down|` is of the order of `2 * 160 * u * sum|a * w|` plus one FP16 ulp,
+and the gate logit differs by about `2 * 2560 * u * sum|x * g|` plus one
+ulp. That assumes round-to-nearest in every add. The fused side accumulates
+in V100 HMMA, whose internal rounding is not documented as such, and today's
+side is cuBLAS, so the constant can be low by a small factor. The operative
+acceptance criterion is the one in
+`tests/kernels/test_sm70_fused_decode_fp8_shared.py`, fixed before the first
+GPU run: close within 2e-3, at most 2 FP16 ulp where the reference is at
+least 2^-10, and fewer than 5% of elements differing. This is a bounded
+difference. It is not lossless and not bit-identical end to end, and over 48
+layers it can flip near-tie tokens and change MTP acceptance.
+
+**Admission and fallback.** Admission is decided once at load time from
+static facts and logs one reason per rejected layer; a rejected or unstamped
+layer makes exactly the calls it made before. Per call, batch-invariant
+mode, the MLP-internals trace, FP16 accumulation and a routed-expert capture
+hook keep the unfused path and are named once.
+
+**Status.** 2026-12-13, first GPU run: the kernel checks passed, switch-off
+output was bit-identical to the build without the feature, and the switch
+did not engage because admission then rejected internal-router blocks (48 of
+48). The current code admits them. The step-time effect is not measured.
+Two launches leave the critical path of each layer (the route plan and the
+final add), which is an inference from the launch list above and not a
+timing. The baseline to beat is decode step p50 12.8 to 13.5 ms at 1k to
+128k context. The switch stays off until that gain is measured beyond noise
+and a paired quality run passes.
