@@ -185,6 +185,47 @@ def _set_env_default(
         report.applied_env_defaults[env_name] = value
 
 
+def kv_transfer_connector(engine_args: Any) -> tuple[str | None, dict[str, Any]]:
+    """Return ``(kv_connector, kv_connector_extra_config)`` of the engine args.
+
+    The CLI hands over a parsed ``KVTransferConfig``; programmatic callers may
+    still carry a dict or the raw JSON string at the point the profile runs.
+    """
+    kv_transfer = getattr(engine_args, "kv_transfer_config", None)
+    if isinstance(kv_transfer, str):
+        try:
+            kv_transfer = json.loads(kv_transfer)
+        except (ValueError, TypeError):
+            kv_transfer = None
+    if isinstance(kv_transfer, dict):
+        connector = kv_transfer.get("kv_connector")
+        extra = kv_transfer.get("kv_connector_extra_config")
+    else:
+        connector = getattr(kv_transfer, "kv_connector", None)
+        extra = getattr(kv_transfer, "kv_connector_extra_config", None)
+    return (
+        str(connector) if connector else None,
+        dict(extra) if isinstance(extra, dict) else {},
+    )
+
+
+def kv_connector_blocking_qsa_host_kv(engine_args: Any) -> str | None:
+    """Name the KV offload setting that keeps QSA host KV inactive, or None.
+
+    Same condition as the last two checks of ``resolve_qsa_host_kv``
+    (``vllm/models/qwen4_exp/common/kv_policy.py``): host-authoritative QSA
+    storage is refused whenever ``kv_offloading_size`` is set (VllmConfig turns
+    it into a connector) and for every ``kv_transfer_config.kv_connector``.
+    """
+    offloading_size = getattr(engine_args, "kv_offloading_size", None)
+    if offloading_size is not None:
+        return f"kv_offloading_size={offloading_size}"
+    connector, _ = kv_transfer_connector(engine_args)
+    if connector is not None:
+        return f"kv_connector={connector}"
+    return None
+
+
 def resolve_sm70_auto_profile(
     engine_args: Any,
     model_config: Any,
@@ -627,6 +668,13 @@ def resolve_sm70_auto_profile(
         is_compact_qwen4_32gb = (
             vram_tier in ("16gb", "32gb") and 0 < hidden_size <= 2048
         )
+        # resolve_qsa_host_kv() keeps host KV inactive with any KV connector
+        # (or kv_offloading_size). The host-KV defaults and the DCP=2 split of
+        # the same recipe must then stay off: a bounded state pool without
+        # host owners fails KV sizing, and SimpleCPUOffloadConnector only
+        # runs at DCP=1.
+        kv_connector = kv_connector_blocking_qsa_host_kv(engine_args)
+        skipped_for_kv_connector: list[str] = []
 
         if (
             tp == 4
@@ -637,7 +685,10 @@ def resolve_sm70_auto_profile(
                 1,
             )
         ):
-            _apply("decode_context_parallel_size", 2)
+            if kv_connector is None:
+                _apply("decode_context_parallel_size", 2)
+            else:
+                skipped_for_kv_connector.append("decode_context_parallel_size=2")
 
         is_compact_qwen4_tp4_nvlink = (
             is_compact_qwen4_32gb and hw.interconnect == "nvlink" and tp >= 4
@@ -679,7 +730,18 @@ def resolve_sm70_auto_profile(
             _apply("reasoning_parser", "qwen3")
 
         # Tiered QSA Host KV budgets based on real physical RAM (never swap) + VRAM.
-        if not is_compact_qwen4_32gb and tp >= 2:
+        auto_qsa_host_kv = not is_compact_qwen4_32gb and tp >= 2
+        if auto_qsa_host_kv and kv_connector is not None:
+            auto_qsa_host_kv = False
+            skipped_for_kv_connector.append("QSA host KV")
+        if skipped_for_kv_connector:
+            # First, so the ready banner (two entries) always shows it.
+            report.degradations.insert(
+                0,
+                f"{kv_connector}: skipped {' and '.join(skipped_for_kv_connector)} "
+                "defaults (QSA host KV is not qualified with KV connectors)",
+            )
+        if auto_qsa_host_kv:
             _apply_kc("qsa_host_kv", True, False)
             _apply_kc("qsa_host_kv_dtype", "int8_per_token_head", "fp8_e4m3")
             _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
@@ -795,7 +857,7 @@ def resolve_sm70_auto_profile(
 
         # Unknown host RAM conservatively maps to medium rather than high to avoid
         # unexpectedly allocating ~2 GiB GPU hot cache + giant pinned host pools.
-        if not is_compact_qwen4_32gb and tp >= 2:
+        if auto_qsa_host_kv:
             if vram_tier == "32gb" and host_ram_tier == "high":
                 # 262K hot tokens covers c=8 @ 64K (8 * 32K = 256K local under DCP=2)
                 # without PCIe miss thrashing, and 64K draft hot tokens (+48 MiB)
