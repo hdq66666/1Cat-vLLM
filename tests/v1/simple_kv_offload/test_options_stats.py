@@ -6,6 +6,7 @@ checks (CPU only)."""
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import msgspec
 import pytest
@@ -258,6 +259,17 @@ def test_build_kv_connector_stats_round_trip() -> None:
 # ---------------------------------------------------------------------------
 # Host memory
 # ---------------------------------------------------------------------------
+# The real reader: the fixture below replaces the module attribute.
+_read_cgroup_headroom_bytes = host_mem.read_cgroup_headroom_bytes
+
+
+@pytest.fixture(autouse=True)
+def _no_cgroup_limit(monkeypatch) -> None:
+    """The checks below set MemAvailable: a cgroup memory limit of the machine
+    running the tests must not tighten it."""
+    monkeypatch.setattr(host_mem, "read_cgroup_headroom_bytes", lambda: None)
+
+
 def test_read_mem_available_bytes(monkeypatch) -> None:
     meminfo = "MemTotal:       263842396 kB\nMemAvailable:   69222068 kB\n"
     monkeypatch.setattr(
@@ -373,3 +385,205 @@ def test_settle_option_parsing() -> None:
     assert parse_options({"host_mem_settle_s": 0}).host_mem_settle_s == 0.0
     with pytest.raises(ValueError):
         parse_options({"host_mem_settle_s": -1})
+
+
+# ---------------------------------------------------------------------------
+# Host memory below a cgroup memory limit
+# ---------------------------------------------------------------------------
+def _host_files(
+    tmp_path: Path,
+    *,
+    limit: int | str | None,
+    usage: int | None,
+    stat: dict[str, int] | None = None,
+    v1: bool = False,
+) -> tuple[Path, Path]:
+    """A /proc/meminfo of a 128 GiB host and a cgroup v2 (or v1) directory."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        f"MemTotal:       {128 * GiB // 1024} kB\n"
+        f"MemAvailable:   {100 * GiB // 1024} kB\n"
+    )
+    cgroup = tmp_path / "cgroup"
+    base = cgroup / "memory" if v1 else cgroup
+    base.mkdir(parents=True)
+    limit_name, usage_name = (
+        ("memory.limit_in_bytes", "memory.usage_in_bytes")
+        if v1
+        else ("memory.max", "memory.current")
+    )
+    if limit is not None:
+        (base / limit_name).write_text(f"{limit}\n")
+    if usage is not None:
+        (base / usage_name).write_text(f"{usage}\n")
+    if stat is not None:
+        (base / "memory.stat").write_text(
+            "".join(f"{key} {value}\n" for key, value in stat.items())
+        )
+    return meminfo, cgroup
+
+
+def test_cgroup_headroom_counts_page_cache_as_available(tmp_path) -> None:
+    # 64 GiB limit, 40 GiB charged; 12 GiB of that is page cache the kernel
+    # drops before the limit is hit (shared memory is not).
+    stat = {
+        "anon": 26 * GiB,
+        "file": 14 * GiB,
+        "shmem": 2 * GiB,
+        "inactive_anon": 20 * GiB,
+        "active_anon": 8 * GiB,
+        "inactive_file": 10 * GiB,
+        "active_file": 2 * GiB,
+    }
+    meminfo, cgroup = _host_files(tmp_path, limit=64 * GiB, usage=40 * GiB, stat=stat)
+    assert (
+        _read_cgroup_headroom_bytes(meminfo_path=meminfo, cgroup_root=cgroup)
+        == 36 * GiB
+    )
+
+
+def test_cgroup_headroom_without_memory_stat(tmp_path) -> None:
+    meminfo, cgroup = _host_files(tmp_path, limit=64 * GiB, usage=40 * GiB)
+    assert (
+        _read_cgroup_headroom_bytes(meminfo_path=meminfo, cgroup_root=cgroup)
+        == 24 * GiB
+    )
+
+
+def test_cgroup_headroom_never_exceeds_the_limit(tmp_path) -> None:
+    stat = {"inactive_file": 50 * GiB, "active_file": 0}
+    meminfo, cgroup = _host_files(tmp_path, limit=64 * GiB, usage=40 * GiB, stat=stat)
+    assert (
+        _read_cgroup_headroom_bytes(meminfo_path=meminfo, cgroup_root=cgroup)
+        == 64 * GiB
+    )
+
+
+def test_cgroup_headroom_cgroup_v1(tmp_path) -> None:
+    # v1 lists the cgroup's own counters and the hierarchical totals.
+    stat = {
+        "inactive_file": 1 * GiB,
+        "active_file": 1 * GiB,
+        "total_inactive_file": 6 * GiB,
+        "total_active_file": 2 * GiB,
+    }
+    meminfo, cgroup = _host_files(
+        tmp_path, limit=48 * GiB, usage=40 * GiB, stat=stat, v1=True
+    )
+    assert (
+        _read_cgroup_headroom_bytes(meminfo_path=meminfo, cgroup_root=cgroup)
+        == 16 * GiB
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit", "usage", "v1"),
+    [
+        ("max", 40 * GiB, False),  # cgroup v2 without a limit
+        (None, None, False),  # no memory controller files at all
+        (256 * GiB, 40 * GiB, False),  # a limit above MemTotal does not apply
+        (0x7FFFFFFFFFFFF000, 40 * GiB, True),  # cgroup v1 "unlimited"
+        (64 * GiB, None, False),  # usage unknown
+    ],
+    ids=["v2-max", "no-files", "above-memtotal", "v1-unlimited", "no-usage"],
+)
+def test_cgroup_headroom_is_none_without_an_applicable_limit(
+    tmp_path, limit, usage, v1
+) -> None:
+    meminfo, cgroup = _host_files(tmp_path, limit=limit, usage=usage, v1=v1)
+    assert _read_cgroup_headroom_bytes(meminfo_path=meminfo, cgroup_root=cgroup) is None
+
+
+@pytest.fixture
+def host_mem_log(monkeypatch) -> list[str]:
+    """Rendered log lines of the host memory checks."""
+    lines: list[str] = []
+
+    class _Logger:
+        def info(self, msg: str, *args) -> None:
+            lines.append(msg % args)
+
+        warning = info
+
+    monkeypatch.setattr(host_mem, "logger", _Logger())
+    return lines
+
+
+def test_floor_checks_take_the_tighter_of_meminfo_and_cgroup(
+    monkeypatch, host_mem_log
+) -> None:
+    headroom: list[int | None] = [60 * GiB]
+    monkeypatch.setattr(host_mem, "read_mem_available_bytes", lambda: 100 * GiB)
+    monkeypatch.setattr(host_mem, "read_cgroup_headroom_bytes", lambda: headroom[0])
+
+    # 60 GiB below the cgroup limit - 32 GiB tier = 28 GiB: above the floor.
+    host_mem.check_host_mem_before_pinning(32 * GiB, 15.0, "test")
+    assert host_mem_log == [
+        (
+            "test: MemAvailable 60.00 GiB, CPU KV tier 32.00 GiB, 28.00 GiB would "
+            "remain (minimum 15.00 GiB), source: cgroup memory limit"
+        )
+    ]
+    host_mem.check_host_mem_after_pinning(15.0, "test")
+    assert host_mem_log[-1] == (
+        "test: MemAvailable 60.00 GiB after pinning, source: cgroup memory limit"
+    )
+
+    # The host still has 100 GiB, the cgroup 46: 14 GiB would remain.
+    headroom[0] = 46 * GiB
+    with pytest.raises(
+        ValueError,
+        match=r"would leave 14\.00 GiB MemAvailable under the cgroup memory limit, "
+        r"below min_host_mem_available_gib=15\.0\.",
+    ):
+        host_mem.check_host_mem_before_pinning(32 * GiB, 15.0, "test")
+    headroom[0] = 14 * GiB
+    with pytest.raises(
+        ValueError,
+        match=r"MemAvailable under the cgroup memory limit is 14\.00 GiB "
+        r"after the CPU KV tier was pinned",
+    ):
+        host_mem.check_host_mem_after_pinning(15.0, "test")
+
+    # A limit that leaves more than MemAvailable, or no limit: /proc/meminfo.
+    for looser in (120 * GiB, None):
+        headroom[0] = looser
+        host_mem_log.clear()
+        host_mem.check_host_mem_before_pinning(32 * GiB, 15.0, "test")
+        host_mem.check_host_mem_after_pinning(15.0, "test")
+        assert host_mem_log == [
+            (
+                "test: MemAvailable 100.00 GiB, CPU KV tier 32.00 GiB, 68.00 GiB "
+                "would remain (minimum 15.00 GiB), source: /proc/meminfo"
+            ),
+            "test: MemAvailable 100.00 GiB after pinning, source: /proc/meminfo",
+        ]
+
+
+def test_settle_loop_follows_the_cgroup_headroom(monkeypatch, host_mem_log) -> None:
+    fake = _FakeTime()
+    _readings(monkeypatch, [100.0], fake)
+    headroom = [9.3, 9.6, 12.4]
+    monkeypatch.setattr(
+        host_mem,
+        "read_cgroup_headroom_bytes",
+        lambda: int((headroom.pop(0) if len(headroom) > 1 else headroom[0]) * GiB),
+    )
+    host_mem.check_host_mem_after_pinning(10.0, "test", settle_s=60.0)
+    assert fake.now == 2 * host_mem.SETTLE_POLL_S
+    assert host_mem_log == [
+        (
+            "test: MemAvailable 12.40 GiB after pinning (lowest 9.30 GiB while "
+            "waiting), source: cgroup memory limit"
+        )
+    ]
+
+
+def test_unknown_mem_available_does_not_consult_the_cgroup(monkeypatch) -> None:
+    def unexpected() -> int | None:
+        raise AssertionError("the cgroup reader must not replace MemAvailable")
+
+    monkeypatch.setattr(host_mem, "read_mem_available_bytes", lambda: None)
+    monkeypatch.setattr(host_mem, "read_cgroup_headroom_bytes", unexpected)
+    host_mem.check_host_mem_before_pinning(32 * GiB, 15.0, "test")
+    host_mem.check_host_mem_after_pinning(15.0, "test")

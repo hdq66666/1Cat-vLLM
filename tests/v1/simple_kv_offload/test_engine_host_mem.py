@@ -58,14 +58,19 @@ def _vllm_config(
 
 @pytest.fixture
 def mem_available(monkeypatch):
-    """Set MemAvailable seen by the host memory checks (None = unknown)."""
-    state: dict[str, Any] = {"bytes": None, "reads": 0}
+    """Set MemAvailable seen by the host memory checks (None = unknown), and
+    the headroom below a cgroup memory limit (None = no limit; the limit of
+    the machine running the tests must not leak in)."""
+    state: dict[str, Any] = {"bytes": None, "reads": 0, "cgroup_bytes": None}
 
     def read() -> int | None:
         state["reads"] += 1
         return state["bytes"]
 
     monkeypatch.setattr(host_mem, "read_mem_available_bytes", read)
+    monkeypatch.setattr(
+        host_mem, "read_cgroup_headroom_bytes", lambda: state["cgroup_bytes"]
+    )
     return state
 
 
@@ -113,6 +118,23 @@ def test_charges_only_the_ranks_on_this_node(mem_available) -> None:
     mem_available["bytes"] = 46 * GiB
     with pytest.raises(ValueError):
         _check_simple_cpu_offload_host_mem(vllm_config)
+
+
+def test_refuses_when_the_cgroup_limit_leaves_too_little(mem_available) -> None:
+    # The host has room (120 GiB MemAvailable), the container does not:
+    # 46 GiB below its memory limit - 32 GiB tier < 15 GiB.
+    mem_available["bytes"] = 120 * GiB
+    mem_available["cgroup_bytes"] = 46 * GiB
+    with pytest.raises(ValueError, match=r"14\.00 GiB .*cgroup memory limit"):
+        _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
+    # A limit that leaves more than MemAvailable does not relax the check.
+    mem_available["bytes"] = 46 * GiB
+    mem_available["cgroup_bytes"] = 120 * GiB
+    with pytest.raises(ValueError, match=r"14\.00 GiB MemAvailable, below"):
+        _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
+    mem_available["bytes"] = 120 * GiB
+    mem_available["cgroup_bytes"] = 47 * GiB
+    _check_simple_cpu_offload_host_mem(_vllm_config(extra_config=PROD_CONFIG))
 
 
 def test_unknown_mem_available_is_not_fatal(mem_available) -> None:
