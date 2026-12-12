@@ -266,6 +266,7 @@ def apply_runtime_policy_defaults(self):
     from vllm.config.policy_defaults import PolicyDefaults
     from vllm.model_executor.models.runtime_defaults import (
         _is_sm70_qwen38_decode_compile_contract,
+        explicit_ple_offload_rejection,
         resident_ple_lane_rejection,
     )
     from vllm.platforms import current_platform
@@ -536,6 +537,13 @@ def apply_runtime_policy_defaults(self):
             )
         ):
             ple_offload_mode = self.offload_config.ple_offload
+            # An explicit mode for a checkpoint the guards above kept on its
+            # resident tiers is applied here. Refuse one its PLE storage cannot
+            # serve now, before any default or the offload endpoint is set up:
+            # the offload worker would only fail on the table much later.
+            rejection = explicit_ple_offload_rejection(self, ple_offload_mode)
+            if rejection is not None:
+                raise ValueError(rejection)
             ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
                 self.parallel_config,
                 defaults=defaults,
