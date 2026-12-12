@@ -131,7 +131,14 @@ def make_block(calls, *, raw=True):
         ),
     )
     runner = NS(
-        router=NS(top_k=10, renormalize=True, scoring_func="softmax", eplb_state=None),
+        router=NS(
+            top_k=10,
+            renormalize=True,
+            scoring_func="softmax",
+            eplb_state=None,
+            # No modular kernel: the router then emits int32 ids.
+            indices_type_getter=lambda: None,
+        ),
         routed_scaling_factor=1.0,
         _forward_outputs=Recorder(
             calls,
@@ -167,7 +174,7 @@ def make_block(calls, *, raw=True):
         ),
         shared_expert=NS(
             gate_up_proj=gate_up,
-            down_proj=NS(weight=DOWN_W, bias=None),
+            down_proj=NS(weight=DOWN_W, bias=None, reduce_results=False),
             expert_gate=NS(weight=GATE_W, bias=None),
         ),
         experts=experts,
@@ -282,6 +289,7 @@ PER_BLOCK = {
     "shared_down_bias": _set(
         "block.shared_expert.down_proj.bias", torch.zeros(HD, dtype=torch.float16)
     ),
+    "shared_down_reduces": _set("block.shared_expert.down_proj.reduce_results", True),
     "shared_gate_layout": _set(
         "block.shared_expert.expert_gate.weight", torch.zeros(HD, dtype=torch.float16)
     ),
@@ -296,6 +304,9 @@ PER_BLOCK = {
         "block.experts.runner.router.scoring_func", "sigmoid"
     ),
     "router_eplb": _set("block.experts.runner.router.eplb_state", NS()),
+    "router_indices_dtype": _set(
+        "block.experts.runner.router.indices_type_getter", lambda: torch.int64
+    ),
     "routed_scaling_factor": _set("block.experts.runner.routed_scaling_factor", 2.0),
     "experts_not_grouped_batch": _set("block.experts.sm70_nvfp4_grouped_batch", False),
     "experts_shape": _set("block.experts.sm70_nvfp4_intermediate_size", 320),

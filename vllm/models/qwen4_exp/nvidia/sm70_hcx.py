@@ -439,6 +439,9 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
         return "shared_down_layout"
     if getattr(down, "bias", None) is not None:
         return "shared_down_bias"
+    if getattr(down, "reduce_results", False):
+        # The fused launch writes the local partial; this layer all-reduces.
+        return "shared_down_reduces"
     expert_gate = getattr(shared_expert, "expert_gate", None)
     if not _is_aligned_fp16(getattr(expert_gate, "weight", None), (1, HD)):
         return "shared_gate_layout"
@@ -467,6 +470,10 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
         return "router_not_softmax_top10"
     if getattr(router, "eplb_state", None) is not None:
         return "router_eplb"
+    indices_type = getattr(router, "indices_type_getter", None)
+    if indices_type is not None and indices_type() not in (None, torch.int32):
+        # Other ids skip the native top-10 and the grouped batch route today.
+        return "router_indices_dtype"
     if float(getattr(runner, "routed_scaling_factor", 1.0) or 1.0) != 1.0:
         return "routed_scaling_factor"
     if not getattr(experts, "sm70_nvfp4_grouped_batch", False):
