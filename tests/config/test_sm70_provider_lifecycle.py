@@ -325,29 +325,32 @@ def test_fused_moe_fp8_shared_switch_is_typed_only_and_hashed_only_when_on():
     assert second.compute_hash() == kernel_baseline
 
 
-def test_fused_moe_fp8_shared_switch_is_ignored_without_its_consumer():
+def test_fused_moe_fp8_shared_switch_is_hashed_under_every_field_selection():
     from vllm.config.kernel import KernelConfig
 
     control = KernelConfig().layer_execution
     policy = KernelConfig(
-        layer_execution={"ple_prefill_conv": True, "fused_moe_decode_fp8_shared": True}
+        layer_execution={"fused_moe_decode_fp8_shared": True}
     ).layer_execution
     assert policy.fused_moe_decode_fp8_shared is True
     control.resolve()
     policy.resolve()
-    control.ple_prefill_conv = True
     assert policy.compute_hash() != control.compute_hash()
+    # The switch belongs to no other policy family. An engine without a
+    # pre-Ampere device, a model without PLE layers and an engine that hashes
+    # every alias all tell it apart from the unset switch.
+    for fields in (
+        ("shared_moe_overlap",),
+        tuple(field for field in policy.aliases if field != "ple_spec_conv"),
+        tuple(policy.aliases),
+    ):
+        control.hash_fields = policy.hash_fields = fields
+        assert policy.compute_hash() != control.compute_hash()
+        policy.fused_moe_decode_fp8_shared = None
+        assert policy.compute_hash() == control.compute_hash()
+        policy.fused_moe_decode_fp8_shared = True
     # An inactive owner hashes nothing.
     control.active = policy.active = False
-    assert policy.compute_hash() == control.compute_hash()
-    control.active = policy.active = True
-    # Engines without a pre-Ampere device hash only the overlap choice.
-    control.hash_fields = policy.hash_fields = ("shared_moe_overlap",)
-    assert policy.compute_hash() == control.compute_hash()
-    # Pre-Ampere engines hash the alias fields; the consumer is present.
-    control.hash_fields = policy.hash_fields = tuple(policy.aliases)
-    assert policy.compute_hash() != control.compute_hash()
-    policy.fused_moe_decode_fp8_shared = None
     assert policy.compute_hash() == control.compute_hash()
 
 

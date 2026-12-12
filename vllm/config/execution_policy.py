@@ -415,12 +415,9 @@ class LayerExecutionPolicy(ExecutionPolicy):
             and (self.hash_fields is None or "ple_spec_conv" in self.hash_fields)
         ):
             factors["ple_prefill_conv"] = True
-        if (
-            self.active
-            and self.fused_moe_decode_fp8_shared
-            and (self.hash_fields is None or "ple_spec_conv" in self.hash_fields)
-        ):
-            # Hashed only when on, so an unset switch keeps every compile key.
+        if self.active and self.fused_moe_decode_fp8_shared:
+            # Hashed whenever on, whichever policy families the model selects;
+            # an unset switch keeps every compile key.
             factors["fused_moe_decode_fp8_shared"] = True
         if (
             self.active
