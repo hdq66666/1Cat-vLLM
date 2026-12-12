@@ -1690,3 +1690,35 @@ requested merge into `onecat/main`. New opt-in defaults and numerical
 contracts remain unchanged. The <20-ms goal and calibrated internal kernel
 attribution remain follow-up work; neither blocks the user's authorized
 integration of this measured improvement. No wheel was produced.
+
+## Fused MoE decode for a channel-FP8 shared expert (opt-in, not qualified)
+
+The four-launch M2..8 MoE decode (`router + shared_up -> select + plan -> w13
+-> w2 + shared_down`) reads an FP16 pack of the shared gate/up weights, so a
+checkpoint whose shared expert is compressed-tensors channel-FP8 keeps the
+unfused path. `kernel_config.layer_execution.fused_moe_decode_fp8_shared`
+(typed only, default off, hashed only while true) lets such a block hand over
+instead: router logits and the shared activation `RN16(silu32(G) * U)` come
+from the same `mlp.gate` and QPN8 gated-pair calls the unfused path makes,
+then the existing select+plan, W13 and W2+shared-down launches run. That is
+five launches where the FP16-pack path has four, with no packed copy, no new
+FP16 image of weight times scale, and no change to compiled code. Router
+logits and the shared activation are bit-identical to the unfused path by
+construction. Top-10 ids and weights are identical only because admission
+requires the exact router policy and the native `top10_batch` library; W13 and
+the routed W2 reduction are expected to be identical because the same kernels
+and split rule run, which a GPU run must confirm. The shared down projection,
+the shared gate and the final add are computed by the fused W2 kernel in a
+different FP32 summation order, with `expf` where today's gate uses `__expf`:
+per element `|d_out| <= |d_down| * gate + |down| * |d_gate| + 2 ulp16`, where
+`|d_down|` is at most about `2 * 160 * 2^-24 * sum|a * w|` plus one FP16 ulp
+and the gate logit differs by at most about `2 * 2560 * 2^-24 * sum|x * g|`
+plus one ulp. This is a bounded difference: it is not lossless and not
+bit-identical end to end, and over 48 layers it can flip near-tie tokens and
+change MTP acceptance. Admission is decided once at load time from static
+facts and logs one reason per rejected layer; a rejected or unstamped layer
+makes exactly the calls it made before. Nothing here has been executed on a
+GPU, the gain over the unfused path is unmeasured (its shared expert may
+already overlap on the auxiliary stream), and the switch stays off until
+`tests/kernels/test_sm70_fused_decode_fp8_shared.py` and a paired quality run
+pass.
