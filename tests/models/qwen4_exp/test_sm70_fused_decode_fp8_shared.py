@@ -710,8 +710,8 @@ def test_stage1_layout_is_restored_by_a_copy_not_a_second_projection(
     logs = capture_logs(monkeypatch)
     block = make_block(calls)
     block._sm70_fused_decode_fp8_shared = True
-    logits = torch.arange(5 * 512, dtype=torch.float16).view(5, 512) / 64
-    act = torch.arange(5 * 160, dtype=torch.float16).view(5, 160) / 32
+    logits = (torch.arange(5 * 512).view(5, 512) / 64).to(torch.float16)
+    act = (torch.arange(5 * 160).view(5, 160) / 32).to(torch.float16)
     odd_logits, odd_act = relayout(logits), relayout(act)
     assert not (odd_act.is_contiguous() and odd_act.data_ptr() % 16 == 0)
     silu = block.shared_expert.gate_up_proj.forward_fused_silu_and_mul
