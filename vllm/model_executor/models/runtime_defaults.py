@@ -583,6 +583,39 @@ def resident_ple_lane_rejection(cfg, lane: str) -> str | None:
     return reason
 
 
+def explicit_ple_offload_rejection(cfg, mode: str) -> str | None:
+    """Why an explicit ``--ple-offload`` mode cannot serve this checkpoint.
+
+    ``disk`` hands the whole table to the PLE offload worker, which maps raw
+    E4M3 or packed GGUF rows from the checkpoint. A table stored in any other
+    format (unquantized BF16/FP16) has no such rows and is served from the
+    device and pinned-host tiers only, which is what ``ram`` and ``auto``
+    select. Returns None for a supported mode and for models without PLE
+    layers; the caller refuses the configuration with the returned message
+    before any worker is set up.
+    """
+    if mode != "disk":
+        return None
+    text = getattr(cfg.model_config, "hf_text_config", None)
+    if not getattr(text, "ple_layer_ids", None):
+        return None
+    if ple_storage_format_rejection(cfg) is None:
+        return None
+    declared = str(getattr(text, "ple_embedding_dtype", "") or "")
+    # An unquantized table is held at the model dtype whatever the checkpoint
+    # declares (Qwen4ExpPLERawEmbeddingMethod).
+    held = str(getattr(cfg.model_config, "dtype", None)).removeprefix("torch.")
+    return (
+        "--ple-offload disk is not supported for this checkpoint: its PLE "
+        "table is not stored as raw E4M3 or packed GGUF rows "
+        f"(ple_embedding_dtype={declared.removeprefix('torch.')!r}, held "
+        f"unquantized as {held}), and the disk tier reads only those. "
+        f"Supported --ple-offload modes for {held} PLE storage: ram (the whole "
+        "table in pinned host memory) and auto (device and pinned-host tiers; "
+        "VLLM_QWEN4EXP_PLE_HOST_GIB sets the host share per rank)."
+    )
+
+
 def sparse_execution_family(model_config):
     """Declare which existing sparse provider the model can consume."""
     text = getattr(model_config, "hf_text_config", None)

@@ -4,8 +4,12 @@
 
 Coverage: placement counts bytes of the storage dtype, the FP8-only disk tier
 is rejected before any table is built, the SM70 Qwen3.8 runtime defaults keep
-such checkpoints off the disk/hybrid PLE lane, and (on CUDA) the raw gather
-kernel returns exactly the stored rows from device and pinned-host memory.
+such checkpoints off the disk/hybrid PLE lane, an explicit ``--ple-offload
+disk`` is refused with the storage dtype and the supported modes, and (on
+CUDA) the raw gather kernel returns exactly the stored rows from device and
+pinned-host memory. The async prefetch of such a table is covered in
+test_ple_prefetch_storage.py, the resolved offload modes in
+test_ple_offload_modes_unquantized.py.
 """
 
 from types import SimpleNamespace
@@ -92,6 +96,51 @@ def test_resident_ple_guard_follows_the_storage_format(monkeypatch, lane, reason
     assert logged == ([] if reason is None else [logged[0]])
     if reason is not None:
         assert reason in logged[0]
+
+
+def _checkpoint_cfg(ple_embedding_dtype, ple_layer_ids=(2,)):
+    text = SimpleNamespace(
+        ple_layer_ids=list(ple_layer_ids), ple_embedding_dtype=ple_embedding_dtype
+    )
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text, dtype=torch.float16),
+        # Neither FP8, GGUF nor ModelOpt metadata, as with a checkpoint whose
+        # quantization config covers other layers only.
+        quant_config=None,
+    )
+
+
+@pytest.mark.parametrize("declared", ["float16", "torch.bfloat16", ""])
+def test_explicit_disk_offload_names_the_storage_and_supported_modes(declared):
+    cfg = _checkpoint_cfg(declared)
+    assert model_defaults.ple_storage_format_rejection(cfg) is not None
+    message = model_defaults.explicit_ple_offload_rejection(cfg, "disk")
+    assert message is not None
+    assert message.startswith("--ple-offload disk is not supported")
+    assert f"ple_embedding_dtype={declared.removeprefix('torch.')!r}" in message
+    assert "held unquantized as float16" in message
+    assert "Supported --ple-offload modes for float16 PLE storage: ram" in message
+    assert "and auto" in message
+    # The resident tiers serve the table, so these modes are never refused.
+    assert model_defaults.explicit_ple_offload_rejection(cfg, "ram") is None
+    assert model_defaults.explicit_ple_offload_rejection(cfg, "auto") is None
+
+
+def test_explicit_disk_offload_stays_available_for_e4m3_storage():
+    cfg = _checkpoint_cfg("float8_e4m3fn")
+    assert model_defaults.ple_storage_format_rejection(cfg) is None
+    for mode in ("disk", "ram", "auto"):
+        assert model_defaults.explicit_ple_offload_rejection(cfg, mode) is None
+
+
+def test_explicit_offload_guard_ignores_models_without_ple(monkeypatch):
+    def unexpected(_cfg):
+        raise AssertionError("storage is only inspected for PLE models")
+
+    monkeypatch.setattr(model_defaults, "ple_storage_format_rejection", unexpected)
+    for layers in (None, []):
+        cfg = _cfg(layers)
+        assert model_defaults.explicit_ple_offload_rejection(cfg, "disk") is None
 
 
 def test_ple_storage_rejection_keeps_the_partition_check_first(monkeypatch):
