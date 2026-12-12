@@ -391,7 +391,9 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
     The handoff reuses the unfused path's own router and channel-FP8 gate/up
     calls. Each term states either that those calls are what runs today, or
     that today's routed half is the grouped W13 and batch-reduce W2 the fused
-    launches repeat. Anything else keeps the unfused path.
+    launches repeat. Anything else keeps the unfused path. Both router
+    layouts qualify: the block calls ``moe_block.gate`` itself, or the runner
+    owns that same module and calls it (internal router).
     """
     from vllm import _sm70_ops as sm70_ops
 
@@ -448,8 +450,15 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
     if getattr(expert_gate, "bias", None) is not None:
         return "shared_gate_bias"
     experts = moe_block.experts
+    runner = getattr(experts, "runner", None)
     if getattr(experts, "is_internal_router", False):
-        return "internal_router"
+        # The runner computes the logits. They are ``moe_block.gate(x)`` only
+        # if it holds that module and does not fold the shared-expert gate
+        # into one combined weight.
+        if getattr(runner, "gate", None) is not moe_block.gate:
+            return "router_gate_not_block_gate"
+        if getattr(runner, "_fse_fuse_gate", False):
+            return "router_fuses_shared_gate"
     router_w = getattr(moe_block.gate, "_sm70_mtp_router_packed", None)
     if router_w is None:
         router_w = getattr(moe_block.gate, "weight", None)
@@ -458,7 +467,11 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
         and tuple(router_w.shape) in ((64, 40, 2, 4, 8, 8), (512, HD))
     ):
         return "router_weight_layout"
-    runner = getattr(experts, "runner", None)
+    if getattr(getattr(runner, "shared_experts", None), "_layer", None) is not (
+        shared_expert
+    ):
+        # The shared term of the unfused output is the one the runner computes.
+        return "shared_expert_not_runner_owned"
     router = getattr(runner, "router", None)
     if not (
         router is not None
@@ -476,6 +489,11 @@ def _fp8_shared_block_reason(moe_block) -> str | None:
         return "router_indices_dtype"
     if float(getattr(runner, "routed_scaling_factor", 1.0) or 1.0) != 1.0:
         return "routed_scaling_factor"
+    if (
+        getattr(runner, "routed_input_transform", None) is not None
+        or getattr(runner, "routed_output_transform", None) is not None
+    ):
+        return "routed_transform"
     if not getattr(experts, "sm70_nvfp4_grouped_batch", False):
         return "experts_not_grouped_batch"
     if (
@@ -518,9 +536,10 @@ def attach_sm70_fused_decode_fp8_shared(model, vllm_config) -> int:
 
     Runs once after weight preparation, behind
     ``kernel_config.layer_execution.fused_moe_decode_fp8_shared``. An admitted
-    block keeps the unfused path's router logits and QPN8 gate/up activation
-    and hands them to the fused select+plan, W13 and W2+shared-down launches
-    at M=2..8. Only that last launch changes arithmetic (shared down
+    block keeps the unfused path's router logits and QPN8 gate/up activation,
+    the latter on the auxiliary stream when the unfused shared expert runs
+    there, and hands them to the fused select+plan, W13 and W2+shared-down
+    launches at M=2..8. Only that last launch changes arithmetic (shared down
     projection, gate and final add): a bounded difference, not bit-identical
     to the unfused path. Every other block keeps today's path and records why.
     """
@@ -566,44 +585,104 @@ def attach_sm70_fused_decode_fp8_shared(model, vllm_config) -> int:
     return admitted
 
 
+def _fp8_shared_stage1_value(
+    value, rows: int, width: int, device: torch.device
+) -> torch.Tensor | None:
+    """A stage-1 result in the layout the fused launches check, else ``None``.
+
+    Admission fixed its shape and dtype. Contiguity and alignment are restored
+    by a copy of the same values, never by a second projection.
+    """
+    if not (
+        isinstance(value, torch.Tensor)
+        and tuple(value.shape) == (rows, width)
+        and value.dtype == torch.float16
+        and value.device == device
+    ):
+        return None
+    if not (value.is_contiguous() and value.data_ptr() % 16 == 0):
+        value = value.clone(memory_format=torch.contiguous_format)
+    return value
+
+
+def _fp8_shared_join(stream) -> None:
+    """Make the current stream wait for the auxiliary shared gate/up launch."""
+    if stream is not None:
+        from vllm.utils.torch_utils import current_stream
+
+        current_stream().wait_stream(stream)
+
+
 def _fp8_shared_handoff_stage1(
     moe_block, shared_expert, x: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+) -> tuple[torch.Tensor, torch.Tensor, Any] | None:
     """Router logits and channel-FP8 shared activation of the unfused path.
 
-    Both come from the calls that path itself makes at M=2..8, so they are
-    bit-identical to it by construction. ``None`` keeps the unfused path.
+    Both come from the calls that path itself makes at M=2..8, with the same
+    operand: ``moe_block.gate``, which is the module an internal-router runner
+    calls, and the QPN8 gated-SiLU gate/up. They are therefore bit-identical
+    to it by construction. The gate/up stays on the stream the runner's shared
+    expert uses: its auxiliary stream when that overlaps the router and the
+    routed experts, forked at the runner's own sync point.
+
+    Returns the two tensors and the stream to join before the activation is
+    read (``None`` when it ran inline), or ``None`` to keep the unfused path.
     """
+    from vllm import _prefill_custom_ops as prefill_ops
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExpertsOrder,
+    )
+
     m = x.shape[0]
+    shared = moe_block.experts.runner.shared_experts
+    gate_up = shared_expert.gate_up_proj
+    prefill_ops.wait_peer_prefill_if_needed(x)
+    # The runner's own first step. With overlap it records ``x`` for the
+    # auxiliary stream and makes that stream wait for the current one.
+    shared.maybe_sync_shared_experts_stream(x)
+    overlapped = (
+        shared._determine_shared_experts_order(x)
+        == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+    )
+    stream = shared._stream if overlapped else None
+    if stream is None:
+        shared_act = _fp8_shared_stage1_value(
+            gate_up.forward_fused_silu_and_mul(x), m, 160, x.device
+        )
+    else:
+        with torch.cuda.stream(stream):
+            shared_act = _fp8_shared_stage1_value(
+                gate_up.forward_fused_silu_and_mul(x), m, 160, x.device
+            )
     router_logits, _ = moe_block.gate(x)
-    shared_act = shared_expert.gate_up_proj.forward_fused_silu_and_mul(x)
+    router_logits = _fp8_shared_stage1_value(router_logits, m, 512, x.device)
     for term, value, width in (
         ("router_logits", router_logits, 512),
         ("shared_act", shared_act, 160),
     ):
-        # The fused launches check layout and alignment and raise otherwise.
-        if not (
-            isinstance(value, torch.Tensor)
-            and tuple(value.shape) == (m, width)
-            and value.dtype == torch.float16
-            and value.device == x.device
-            and value.is_contiguous()
-            and value.data_ptr() % 16 == 0
-        ):
+        if value is None:
+            # Admission fixed both layouts, so this needs a projection that
+            # changed its output after loading. Stage 1 ran for nothing and
+            # the unfused path repeats it: the block leaves the handoff here,
+            # which bounds that cost to this one call.
+            _fp8_shared_join(stream)
+            moe_block._sm70_fused_decode_fp8_shared = False
+            moe_block._sm70_fused_decode_fp8_shared_reason = f"{term}_layout"
             logger.warning_once(
-                "SM70 Wave-5 FP8-shared handoff declined for m=%d: %s is not a "
-                "contiguous aligned FP16 [%d, %d] tensor; keeping the unfused path.",
+                "SM70 Wave-5 FP8-shared handoff declined for m=%d: %s is not an "
+                "FP16 [%d, %d] tensor on the input device. The block keeps the "
+                "unfused path from now on.",
                 m,
                 term,
                 m,
                 width,
             )
             return None
-    return router_logits, shared_act
+    return router_logits, shared_act, stream
 
 
-def _fp8_shared_handoff_decline(moe_block, x: torch.Tensor) -> str:
-    """Name the runtime guard that kept an admitted block on the unfused path."""
+def _fp8_shared_handoff_guard(moe_block, x: torch.Tensor) -> str | None:
+    """First per-call guard that keeps an admitted block on the unfused path."""
     import vllm.envs as envs
     from vllm.config.sm70_runtime import capture_runtime_trace
 
@@ -625,8 +704,11 @@ def _fp8_shared_handoff_decline(moe_block, x: torch.Tensor) -> str:
     gate_up = moe_block.shared_expert.gate_up_proj
     if getattr(gate_up, "_sm70_mtp_shared_packed", None) is not None:
         return "fp16_shared_pack_present"
-    # Operators, expert layout or weights no longer match what admission read.
-    return "load_time_contract_changed"
+    router = getattr(moe_block.experts.runner, "router", None)
+    if getattr(router, "capture_fn", None) is not None:
+        # The routed-expert capture hook only runs in the unfused selection.
+        return "router_capture"
+    return None
 
 
 def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -1010,27 +1092,18 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
         # down projection, gate and add) then differs from that path.
         handoff_ready = (
             not fused_ready
-            and packed_shared is None
             and getattr(moe_block, "_sm70_fused_decode_fp8_shared", False)
-            and not envs.VLLM_BATCH_INVARIANT
-            and not capture_runtime_trace().qwen_mlp_internals
-            and isinstance(router_w, torch.Tensor)
-            and isinstance(down_w, torch.Tensor)
-            and isinstance(gate_w, torch.Tensor)
-            and tuple(router_w.shape) in ((64, 40, 2, 4, 8, 8), (512, HD))
-            and tuple(down_w.shape) == (HD, 160)
-            and tuple(gate_w.shape) == (1, HD)
-            and down_w.dtype == gate_w.dtype == torch.float16
-            and down_w.is_contiguous()
-            and gate_w.is_contiguous()
-            and down_w.data_ptr() % 16 == 0
-            and gate_w.data_ptr() % 16 == 0
+            and _fp8_shared_handoff_guard(moe_block, x) is None
+            and _is_aligned_fp16(down_w, (HD, 160))
+            and _is_aligned_fp16(gate_w, (1, HD))
         )
         handoff = (
             _fp8_shared_handoff_stage1(moe_block, shared_expert, x)
             if handoff_ready
             else None
         )
+        # The auxiliary stream that carries the handoff's shared activation.
+        shared_stream = None
         if fused_ready or handoff is not None:
             from vllm.model_executor.layers.fused_moe.sm70.fp4_workspace import (
                 NvFp4MoEWorkspace,
@@ -1039,7 +1112,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             codec = layer.sm70_fp4_codec
             buffers = NvFp4MoEWorkspace.get_grouped(layer, m, need_routed=False)
             if handoff is not None:
-                router_logits, shared_act = handoff
+                router_logits, shared_act, shared_stream = handoff
             else:
                 router_logits = x.new_empty((m, 512))
                 shared_act = x.new_empty((m, 160))
@@ -1092,6 +1165,8 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     w13_split_k,
                     interleaved,
                 )
+                if shared_stream is not None:
+                    _fp8_shared_join(shared_stream)
                 torch.ops._C.nvfp4_grouped_w2_batch_reduce_raw_shared_sm70_out(
                     out,
                     buffers["intermediate"],
@@ -1122,6 +1197,8 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     w13_split_k,
                     interleaved,
                 )
+                if shared_stream is not None:
+                    _fp8_shared_join(shared_stream)
                 torch.ops._C.nvfp4_grouped_w2_batch_reduce_shared_sm70_out(
                     out,
                     buffers["intermediate"],
@@ -1139,9 +1216,12 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 )
             if handoff is not None:
                 logger.info_once(
-                    "SM70 Wave-5 FP8-shared 5-launch MoE decode enabled "
-                    "(router -> QPN8 shared gate/up -> select+plan -> w13 -> "
-                    "w2+shared_down; bounded-difference shared down/gate/add)."
+                    "SM70 Wave-5 FP8-shared MoE decode enabled (router -> "
+                    "select+plan -> w13 -> w2+shared_down, QPN8 shared gate/up "
+                    "%s; bounded-difference shared down/gate/add).",
+                    "overlapped on the auxiliary stream"
+                    if shared_stream is not None
+                    else "inline before the router",
                 )
             else:
                 logger.info_once(
@@ -1170,7 +1250,8 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             shared_expert is not None,
             packed_shared_ok,
         )
-        # Stage 1 names its own term; every other decline is a guard above.
+        # Stage 1 names its own term and clears the stamp; every other
+        # decline is a per-call guard or a weight that changed after loading.
         if not handoff_ready and getattr(
             moe_block, "_sm70_fused_decode_fp8_shared", False
         ):
@@ -1178,7 +1259,8 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 "SM70 Wave-5 FP8-shared handoff declined for m=%d: %s; keeping "
                 "the unfused path.",
                 m,
-                _fp8_shared_handoff_decline(moe_block, x),
+                _fp8_shared_handoff_guard(moe_block, x)
+                or "load_time_contract_changed",
             )
     runner = moe_block.experts.runner
     if moe_block.experts.is_internal_router:

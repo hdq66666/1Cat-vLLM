@@ -17,6 +17,9 @@ import torch.nn.functional as F
 import vllm.envs as envs
 from vllm import _sm70_ops as sm70_ops
 from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_hcx as hcx
 
@@ -218,14 +221,23 @@ def make_block(w, *, raw=False, interleaved=False, down=None):
         _nvfp4_sm70_intermediate=half(18 * TOP_K, INTER),
         _nvfp4_sm70_sorted_output=half(1, HD),
     )
+    shared_expert = NS(
+        gate_up_proj=SharedGateUp(w.codes, w.scales),
+        down_proj=NS(weight=w.down if down is None else down, bias=None),
+        expert_gate=NS(weight=w.gate, bias=None),
+    )
+    # The runner's shared-expert wrapper, without an auxiliary stream: the
+    # handoff then runs the gate/up inline.
+    experts.runner.shared_experts = NS(
+        _layer=shared_expert,
+        _stream=None,
+        maybe_sync_shared_experts_stream=lambda x: None,
+        _determine_shared_experts_order=lambda x: SharedExpertsOrder.NO_OVERLAP,
+    )
     return NS(
         _sm70_fused_decode_fp8_shared=True,
         gate=Router(w.router),
-        shared_expert=NS(
-            gate_up_proj=SharedGateUp(w.codes, w.scales),
-            down_proj=NS(weight=w.down if down is None else down, bias=None),
-            expert_gate=NS(weight=w.gate, bias=None),
-        ),
+        shared_expert=shared_expert,
         experts=experts,
     )
 

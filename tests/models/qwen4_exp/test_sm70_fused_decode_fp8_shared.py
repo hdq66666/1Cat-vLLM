@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU admission and dispatch regressions for the FP8-shared fused MoE decode.
 
-Recording stand-ins replace every native operator. These tests state which
-block is admitted, why another is not, and which calls then run in which
-order; they make no arithmetic claim.
+Recording stand-ins replace every native operator, the runner's shared-expert
+wrapper and both CUDA streams. These tests state which block is admitted, why
+another is not, and which calls then run in which order and on which stream;
+they make no arithmetic claim. Blocks are built in the production layout
+(the runner owns the router gate) unless a test asks for the external one.
 """
 
 import itertools
+from contextlib import contextmanager
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,12 +21,17 @@ import torch
 import vllm._sm70_ops  # noqa: F401
 import vllm.model_executor.layers.fused_moe.sm70.fp4_workspace  # noqa: F401
 from vllm import _custom_ops as custom_ops
+from vllm import _prefill_custom_ops as prefill_ops
 from vllm import envs
 from vllm.config import sm70_runtime
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_hcx as hcx
 from vllm.sm70_profiles.acceleration import loaded_sm70_preparations
+from vllm.utils import torch_utils
 
 HD = 2560
 RAW_OPS = (
@@ -64,8 +72,33 @@ EXPERT_BANKS = (
     "w2_raw_scale_codes",
     "w2_raw_global_scales",
 )
-FALLBACK = ["gate", "forward_outputs"]
+# Stand-in for the auxiliary stream of the runner's shared expert.
+AUX = NS(name="aux_stream")
+LAYOUTS = pytest.mark.parametrize("internal", [True, False])
 _LOGGER_IDS = itertools.count()
+
+
+def fallback(internal=True):
+    """Calls of the unfused path: an internal-router runner owns the gate."""
+    return ["forward_outputs"] if internal else ["gate", "forward_outputs"]
+
+
+def handoff_calls(w13, w2, *, overlap=True):
+    """Calls of the handoff, with the shared gate/up on the auxiliary stream."""
+    gate_up = (
+        ["stream_enter", "fused_silu", "stream_exit"] if overlap else ["fused_silu"]
+    )
+    join = ["join"] if overlap else []
+    return [
+        "wait_peer",
+        "sync",
+        *gate_up,
+        "gate",
+        "nvfp4_select_and_plan_sm70_out",
+        w13,
+        *join,
+        w2,
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +147,22 @@ def install_ops(monkeypatch, calls, missing=(), effects=None):
     )
 
 
-def make_block(calls, *, raw=True):
+class SharedExpertsStub:
+    """The runner's shared-expert wrapper: sync point, order and stream."""
+
+    def __init__(self, calls, layer, stream):
+        self.calls, self._layer, self._stream = calls, layer, stream
+
+    def maybe_sync_shared_experts_stream(self, x):
+        self.calls.append(("sync", (x,)))
+
+    def _determine_shared_experts_order(self, x):
+        if self._stream is None:
+            return SharedExpertsOrder.NO_OVERLAP
+        return SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+
+
+def make_block(calls, *, raw=True, internal=True, overlap=True):
     """A MoE block as the loader leaves it for the production checkpoint."""
     gate_up = NS(
         sm70_fp8_qpn8=True,
@@ -130,16 +178,36 @@ def make_block(calls, *, raw=True):
             lambda x: torch.zeros(x.shape[0], 160, dtype=torch.float16),
         ),
     )
+    shared_expert = NS(
+        gate_up_proj=gate_up,
+        down_proj=NS(weight=DOWN_W, bias=None, reduce_results=False),
+        expert_gate=NS(weight=GATE_W, bias=None),
+    )
+    gate = Recorder(
+        calls,
+        "gate",
+        lambda x: (torch.zeros(x.shape[0], 512, dtype=torch.float16), None),
+        weight=ROUTER_W,
+    )
     runner = NS(
+        # FusedMoE hands the block's gate to its runner, which then calls it.
+        gate=gate if internal else None,
+        _fse_fuse_gate=False,
         router=NS(
             top_k=10,
             renormalize=True,
             scoring_func="softmax",
             eplb_state=None,
+            capture_fn=None,
             # No modular kernel: the router then emits int32 ids.
             indices_type_getter=lambda: None,
         ),
         routed_scaling_factor=1.0,
+        routed_input_transform=None,
+        routed_output_transform=None,
+        shared_experts=SharedExpertsStub(
+            calls, shared_expert, AUX if overlap else None
+        ),
         _forward_outputs=Recorder(
             calls,
             "forward_outputs",
@@ -147,7 +215,7 @@ def make_block(calls, *, raw=True):
         ),
     )
     experts = NS(
-        is_internal_router=False,
+        is_internal_router=internal,
         runner=runner,
         sm70_nvfp4_grouped_batch=True,
         sm70_nvfp4_num_experts=512,
@@ -166,17 +234,8 @@ def make_block(calls, *, raw=True):
     )
     return NS(
         _sm70_hcx_fused_moe_name="layer0",
-        gate=Recorder(
-            calls,
-            "gate",
-            lambda x: (torch.zeros(x.shape[0], 512, dtype=torch.float16), None),
-            weight=ROUTER_W,
-        ),
-        shared_expert=NS(
-            gate_up_proj=gate_up,
-            down_proj=NS(weight=DOWN_W, bias=None, reduce_results=False),
-            expert_gate=NS(weight=GATE_W, bias=None),
-        ),
+        gate=gate,
+        shared_expert=shared_expert,
         experts=experts,
     )
 
@@ -296,7 +355,13 @@ PER_BLOCK = {
     "shared_gate_bias": _set(
         "block.shared_expert.expert_gate.bias", torch.zeros(1, dtype=torch.float16)
     ),
-    "internal_router": _set("block.experts.is_internal_router", True),
+    # The runner would call a module other than the one the handoff calls.
+    "router_gate_not_block_gate": _set("block.experts.runner.gate", NS()),
+    # One F.linear over cat(gate.weight, shared_expert_gate.weight) instead.
+    "router_fuses_shared_gate": _set("block.experts.runner._fse_fuse_gate", True),
+    "shared_expert_not_runner_owned": _set(
+        "block.experts.runner.shared_experts", None
+    ),
     "router_weight_layout": _set(
         "block.gate.weight", torch.zeros(256, 2048, dtype=torch.float16)
     ),
@@ -308,6 +373,7 @@ PER_BLOCK = {
         "block.experts.runner.router.indices_type_getter", lambda: torch.int64
     ),
     "routed_scaling_factor": _set("block.experts.runner.routed_scaling_factor", 2.0),
+    "routed_transform": _set("block.experts.runner.routed_output_transform", NS()),
     "experts_not_grouped_batch": _set("block.experts.sm70_nvfp4_grouped_batch", False),
     "experts_shape": _set("block.experts.sm70_nvfp4_intermediate_size", 320),
     "experts_codec_missing": _set("block.experts.sm70_fp4_codec", None),
@@ -328,10 +394,11 @@ def stamps(block):
     }
 
 
+@LAYOUTS
 @pytest.mark.parametrize("raw", [True, False])
-def test_well_formed_blocks_are_admitted(raw, calls, monkeypatch):
+def test_well_formed_blocks_are_admitted(raw, internal, calls, monkeypatch):
     logs = capture_logs(monkeypatch)
-    blocks = [make_block(calls, raw=raw) for _ in range(3)]
+    blocks = [make_block(calls, raw=raw, internal=internal) for _ in range(3)]
     unrelated = NS()
     no_shared = make_block(calls)
     no_shared.shared_expert = None
@@ -453,6 +520,12 @@ def names(calls):
     return [name for name, _ in calls]
 
 
+def arguments(calls, name):
+    """Arguments of the only recorded call of ``name``."""
+    (found,) = [args for call, args in calls if call == name]
+    return found
+
+
 @pytest.fixture
 def decode(calls, monkeypatch):
     """Run the decode operator body on CPU storage against the stand-ins."""
@@ -463,6 +536,25 @@ def decode(calls, monkeypatch):
     )
     # No TP group exists here: rows above the HC batch stay local partials.
     monkeypatch.setattr(hcx, "can_defer_ll_allreduce", lambda rows, batch_m=8: True)
+    monkeypatch.setattr(
+        prefill_ops,
+        "wait_peer_prefill_if_needed",
+        Recorder(calls, "wait_peer", lambda x: None),
+    )
+
+    @contextmanager
+    def stream_scope(stream):
+        calls.append(("stream_enter", (stream,)))
+        try:
+            yield
+        finally:
+            calls.append(("stream_exit", (stream,)))
+
+    # Both CUDA streams: the scope a launch runs in, and the join that makes
+    # the current stream wait for the auxiliary one.
+    monkeypatch.setattr(torch.cuda, "stream", stream_scope)
+    current = NS(wait_stream=Recorder(calls, "join", lambda stream: None))
+    monkeypatch.setattr(torch_utils, "current_stream", lambda: current)
 
     def run(block, x):
         monkeypatch.setitem(hcx._FUSED_MOE_BLOCKS, "block", block)
@@ -485,15 +577,17 @@ def fallback_warnings(logs):
     return [text for text in logs["warning"] if text.startswith("SM70 Wave-5 fallback")]
 
 
+@LAYOUTS
+@pytest.mark.parametrize("overlap", [True, False])
 @pytest.mark.parametrize("raw", [True, False])
 @pytest.mark.parametrize("rows,split", [(2, 4), (5, 4), (6, 8), (8, 8)])
 def test_admitted_block_hands_its_stage1_to_the_fused_launches(
-    rows, split, raw, calls, decode, monkeypatch
+    rows, split, raw, overlap, internal, calls, decode, monkeypatch
 ):
     logs = capture_logs(monkeypatch)
     w13, w2 = RAW_OPS if raw else PREPARED_OPS
     install_ops(monkeypatch, calls, effects={w2: lambda out, *args: out.fill_(7.0)})
-    block = make_block(calls, raw=raw)
+    block = make_block(calls, raw=raw, internal=internal, overlap=overlap)
     block._sm70_fused_decode_fp8_shared = True
     logits = torch.zeros(rows, 512, dtype=torch.float16)
     act = torch.zeros(rows, 160, dtype=torch.float16)
@@ -503,63 +597,72 @@ def test_admitted_block_hands_its_stage1_to_the_fused_launches(
     x = hidden(rows)
     out = decode(block, x)
     # The fused router + shared-up launch never runs: there is no FP16 pack.
-    assert names(calls) == [
-        "gate",
-        "fused_silu",
-        "nvfp4_select_and_plan_sm70_out",
-        w13,
-        w2,
-    ]
-    gate_args, silu_args, plan_args, w13_args, w2_args = (args for _, args in calls)
-    assert gate_args[0] is x and silu_args[0] is x
-    assert plan_args[-1] is logits
+    # The runner's ``_forward_outputs`` never runs either, so the gate and the
+    # gate/up projection are each computed exactly once.
+    assert names(calls) == handoff_calls(w13, w2, overlap=overlap)
+    for first in ("wait_peer", "sync", "fused_silu", "gate"):
+        assert arguments(calls, first)[0] is x
+    if overlap:
+        # The gate/up launch is the only one inside the auxiliary stream, and
+        # the current stream joins it after W13, before the launch that reads
+        # the activation.
+        assert arguments(calls, "stream_enter") == (AUX,)
+        assert arguments(calls, "stream_exit") == (AUX,)
+        assert arguments(calls, "join") == (AUX,)
+    assert arguments(calls, "nvfp4_select_and_plan_sm70_out")[-1] is logits
+    w13_args, w2_args = arguments(calls, w13), arguments(calls, w2)
     assert w13_args[1] is x and w13_args[-2:] == (split, False)
     assert w13_args[0] is w2_args[1]
     assert w2_args[0] is out and w2_args[-4] is x and w2_args[-3] is act
     assert w2_args[-2] is DOWN_W and w2_args[-1] is GATE_W
     assert out.shape == (rows, HD) and bool(torch.all(out == 7))
-    assert len(logs["info"]) == 1 and "FP8-shared 5-launch" in logs["info"][0]
+    assert len(logs["info"]) == 1
+    assert "FP8-shared MoE decode enabled" in logs["info"][0]
+    placement = (
+        "overlapped on the auxiliary stream" if overlap else "inline before the router"
+    )
+    assert placement in logs["info"][0]
     assert logs["warning"] == []
+    assert stamps(block) == {"_sm70_fused_decode_fp8_shared": True}
 
 
-def test_attached_block_takes_the_handoff(calls, decode, monkeypatch):
+@LAYOUTS
+def test_attached_block_takes_the_handoff(internal, calls, decode, monkeypatch):
     capture_logs(monkeypatch)
-    block = make_block(calls)
+    block = make_block(calls, internal=internal)
     model = NS(modules=lambda: [block])
     assert hcx.attach_sm70_fused_decode_fp8_shared(model, make_config()) == 1
     decode(block, hidden(5))
-    assert names(calls) == [
-        "gate",
-        "fused_silu",
-        "nvfp4_select_and_plan_sm70_out",
-        *RAW_OPS,
-    ]
+    assert names(calls) == handoff_calls(*RAW_OPS)
 
 
+@LAYOUTS
 @pytest.mark.parametrize("rows", [1, 9])
 def test_rows_outside_the_fused_range_take_the_fallback(
-    rows, calls, decode, monkeypatch
+    rows, internal, calls, decode, monkeypatch
 ):
     logs = capture_logs(monkeypatch)
-    block = make_block(calls)
+    block = make_block(calls, internal=internal)
     block._sm70_fused_decode_fp8_shared = True
     out = decode(block, hidden(rows))
-    assert names(calls) == FALLBACK
+    assert names(calls) == fallback(internal)
     assert bool(torch.all(out == 3))
     assert logs == {"info": [], "warning": []}
 
 
+@LAYOUTS
 @pytest.mark.parametrize("stamp", [None, False])
 @pytest.mark.parametrize("rows", [2, 5, 8])
 def test_unstamped_block_keeps_the_existing_call_list(
-    rows, stamp, calls, decode, monkeypatch
+    rows, stamp, internal, calls, decode, monkeypatch
 ):
     logs = capture_logs(monkeypatch)
-    block = make_block(calls)
+    block = make_block(calls, internal=internal)
     if stamp is not None:
         block._sm70_fused_decode_fp8_shared = stamp
     out = decode(block, hidden(rows))
-    assert names(calls) == FALLBACK
+    # No stream is touched and nothing runs before the unfused path.
+    assert names(calls) == fallback(internal)
     assert bool(torch.all(out == 3))
     assert logs["info"] == []
     # Only the warning that exists without the switch.
@@ -586,6 +689,46 @@ def test_fp16_pack_keeps_the_four_launch_order(stamped, calls, decode, monkeypat
     assert logs["warning"] == []
 
 
+def _strided(values):
+    """The same values with a gap after every element: not contiguous."""
+    wide = torch.zeros(values.shape[0], 2 * values.shape[1], dtype=values.dtype)
+    wide[:, ::2] = values
+    return wide[:, ::2]
+
+
+def _offset(values):
+    """The same values one element into their storage: not 16-byte aligned."""
+    flat = torch.zeros(values.numel() + 1, dtype=values.dtype)
+    flat[1:] = values.flatten()
+    return flat[1:].view(values.shape)
+
+
+@pytest.mark.parametrize("relayout", [_strided, _offset])
+def test_stage1_layout_is_restored_by_a_copy_not_a_second_projection(
+    relayout, calls, decode, monkeypatch
+):
+    logs = capture_logs(monkeypatch)
+    block = make_block(calls)
+    block._sm70_fused_decode_fp8_shared = True
+    logits = torch.arange(5 * 512, dtype=torch.float16).view(5, 512) / 64
+    act = torch.arange(5 * 160, dtype=torch.float16).view(5, 160) / 32
+    odd_logits, odd_act = relayout(logits), relayout(act)
+    assert not (odd_act.is_contiguous() and odd_act.data_ptr() % 16 == 0)
+    silu = block.shared_expert.gate_up_proj.forward_fused_silu_and_mul
+    block.gate.result = lambda x: (odd_logits, None)
+    silu.result = lambda x: odd_act
+    decode(block, hidden(5))
+    assert names(calls) == handoff_calls(*RAW_OPS)
+    for used, source, value in (
+        (arguments(calls, "nvfp4_select_and_plan_sm70_out")[-1], odd_logits, logits),
+        (arguments(calls, RAW_OPS[1])[-3], odd_act, act),
+    ):
+        assert used is not source and torch.equal(used, value)
+        assert used.is_contiguous() and used.data_ptr() % 16 == 0
+    assert logs["warning"] == []
+    assert stamps(block) == {"_sm70_fused_decode_fp8_shared": True}
+
+
 def _no_activation(block, rows):
     silu = block.shared_expert.gate_up_proj.forward_fused_silu_and_mul
     silu.result = lambda x: None
@@ -600,6 +743,7 @@ def _narrow_logits(block, rows):
     block.gate.result = lambda x: (torch.zeros(rows, 256, dtype=torch.float16), None)
 
 
+@LAYOUTS
 @pytest.mark.parametrize(
     "spoil,term",
     [
@@ -608,46 +752,65 @@ def _narrow_logits(block, rows):
         (_narrow_logits, "router_logits"),
     ],
 )
-def test_unusable_stage1_result_falls_back_with_one_named_warning(
-    spoil, term, calls, decode, monkeypatch
+def test_unusable_stage1_result_leaves_the_handoff_after_one_call(
+    spoil, term, internal, calls, decode, monkeypatch
 ):
     logs = capture_logs(monkeypatch)
-    block = make_block(calls)
+    block = make_block(calls, internal=internal)
     block._sm70_fused_decode_fp8_shared = True
     spoil(block, 5)
-    for _ in range(2):
+    for _ in range(3):
         out = decode(block, hidden(5))
         assert bool(torch.all(out == 3))
-    # Stage 1 ran, then the unchanged fallback ran in full; no fused launch.
-    assert names(calls) == ["gate", "fused_silu", *FALLBACK] * 2
+    # Stage 1 ran once, was joined, and the unchanged fallback ran in full.
+    # The block then left the handoff: later calls repeat nothing.
+    stage1 = handoff_calls(*RAW_OPS)[:6]
+    assert stage1[-1] == "gate"
+    assert names(calls) == [*stage1, "join", *fallback(internal) * 3]
+    assert stamps(block) == {
+        "_sm70_fused_decode_fp8_shared": False,
+        "_sm70_fused_decode_fp8_shared_reason": f"{term}_layout",
+    }
     assert logs["info"] == []
     assert len(handoff_warnings(logs)) == 1
     assert f"declined for m=5: {term} is not" in handoff_warnings(logs)[0]
+    assert "keeps the unfused path from now on" in handoff_warnings(logs)[0]
     # The fallback warning that exists without the switch is still logged.
     assert len(fallback_warnings(logs)) == 1 and len(logs["warning"]) == 2
 
 
-def _batch_invariant(monkeypatch, x):
+def _batch_invariant(monkeypatch, block, x):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     return x
 
 
-def _mlp_trace(monkeypatch, x):
+def _mlp_trace(monkeypatch, block, x):
     monkeypatch.setattr(
         sm70_runtime, "capture_runtime_trace", lambda: NS(qwen_mlp_internals=True)
     )
     return x
 
 
-def _strided_input(monkeypatch, x):
+def _strided_input(monkeypatch, block, x):
     return torch.zeros(x.shape[0], 2 * HD, dtype=torch.float16)[:, ::2]
 
 
-def _fp16_accumulation(monkeypatch, x):
+def _fp16_accumulation(monkeypatch, block, x):
     _allow_fp16_accumulation()
     return x
 
 
+def _router_capture(monkeypatch, block, x):
+    block.experts.runner.router.capture_fn = lambda topk_ids: None
+    return x
+
+
+def _moved_down_weight(monkeypatch, block, x):
+    block.shared_expert.down_proj.weight = torch.zeros(HD, 160)
+    return x
+
+
+@LAYOUTS
 @pytest.mark.parametrize(
     "guard,term",
     [
@@ -655,19 +818,23 @@ def _fp16_accumulation(monkeypatch, x):
         (_mlp_trace, "mlp_internals_trace"),
         (_strided_input, "input_layout"),
         (_fp16_accumulation, "fp16_accumulation_enabled"),
+        (_router_capture, "router_capture"),
+        (_moved_down_weight, "load_time_contract_changed"),
     ],
 )
 def test_runtime_guard_keeps_the_fallback_and_is_named(
-    guard, term, calls, decode, monkeypatch
+    guard, term, internal, calls, decode, monkeypatch
 ):
     logs = capture_logs(monkeypatch)
-    block = make_block(calls)
+    block = make_block(calls, internal=internal)
     block._sm70_fused_decode_fp8_shared = True
-    x = guard(monkeypatch, hidden(5))
+    x = guard(monkeypatch, block, hidden(5))
     for _ in range(2):
         out = decode(block, x)
         assert bool(torch.all(out == 3))
-    assert names(calls) == FALLBACK * 2
+    # Nothing ran before the unfused path, and the block stays admitted.
+    assert names(calls) == fallback(internal) * 2
+    assert stamps(block) == {"_sm70_fused_decode_fp8_shared": True}
     assert logs["info"] == []
     assert len(handoff_warnings(logs)) == 1
     assert f"declined for m=5: {term};" in handoff_warnings(logs)[0]
