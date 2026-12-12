@@ -22,7 +22,9 @@ from vllm.v1.attention.backends.flash_v100.spec.metadata_contracts import (
 logger = init_logger("vllm.v1.attention.backends.flash_attn_v100")
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=["num_query_tokens", "real_num_query_tokens"]
+)
 def _sm70_prepare_smallq_decode_metadata_kernel(
     out_block_table_ptr,
     out_seq_lens_ptr,
@@ -60,7 +62,7 @@ def _sm70_prepare_smallq_decode_metadata_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     effective_seq_len = tl.maximum(seq_len, query_len)
     decode_seq_len = effective_seq_len - query_len + token_idx - query_start + 1
-    is_padding = token_idx >= real_num_query_tokens
+    is_padding = (token_idx >= real_num_query_tokens) | (seq_len <= 0)
     tl.store(
         out_seq_lens_ptr + token_idx,
         tl.where(is_padding, 0, decode_seq_len),
@@ -191,7 +193,7 @@ def _sm70_prepare_grouped_smallq_decode_metadata_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     effective_seq_len = tl.maximum(seq_len, query_len)
     decode_seq_len = effective_seq_len - query_len + token_idx - query_start + 1
-    is_padding = token_idx >= real_num_query_tokens
+    is_padding = (token_idx >= real_num_query_tokens) | (seq_len <= 0)
     tl.store(
         out_seq_lens + token_idx,
         tl.where(is_padding, 0, decode_seq_len),

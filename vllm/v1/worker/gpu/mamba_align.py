@@ -72,6 +72,8 @@ def _copy_mamba_state_to_block_id(
         # Temporal state chooses the accepted speculative column.
         if TEMPORAL_REPLAY:
             src_block_id = tl.load(block_table + src_col).to(tl.int64)
+            if src_block_id == dst_block_id:
+                return
         else:
             src_block_id = tl.load(block_table + src_col + token_bias).to(tl.int64)
         src_addr = state_base_addr + src_block_id * state_block_stride
@@ -157,6 +159,8 @@ def preprocess_mamba_align_fused_kernel(
     num_reqs,
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
+    batch_num_accepted_out_ptr=None,
+    num_reqs_padded=0,
 ):
     """Advance running state columns and emit any required pre-copy inputs."""
     rows = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -186,11 +190,16 @@ def preprocess_mamba_align_fused_kernel(
     # speculative step, materialize the accepted slot there even if the request
     # stays in the same Mamba block; the non-spec kernels cannot select it.
     single_token_tail = (query_end - query_start == 1) & (token_bias > 0)
+    reset_accepted = crossed_boundary | single_token_tail
     tl.store(
         num_accepted_tokens_ptr + req_indices,
         1,
-        mask=mask & (crossed_boundary | single_token_tail),
+        mask=mask & reset_accepted,
     )
+    if batch_num_accepted_out_ptr is not None:
+        out_mask = rows < num_reqs_padded
+        post_accepted = tl.where(mask & ~reset_accepted, num_accepted, 1)
+        tl.store(batch_num_accepted_out_ptr + rows, post_accepted, mask=out_mask)
 
 
 @triton.jit
@@ -232,7 +241,7 @@ def _precopy_mamba_align_kernel(
         return
     _copy_mamba_state_block(
         state_idx,
-        batch_idx,
+        req_idx,
         src_col,
         dst_col,
         token_bias,
@@ -304,7 +313,7 @@ def _postprocess_mamba_align_kernel(
         if not skip_full:
             _copy_mamba_state_block(
                 state_meta_idx,
-                batch_idx,
+                req_idx,
                 src_col,
                 dst_col,
                 token_bias,
@@ -348,7 +357,7 @@ def _postprocess_mamba_align_kernel(
                 if not skip_ckpt:
                     _copy_mamba_state_to_block_id(
                         state_meta_idx,
-                        batch_idx,
+                        req_idx,
                         src_col,
                         ckpt_dst_id,
                         bias_64,

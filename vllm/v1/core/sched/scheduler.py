@@ -394,15 +394,22 @@ class Scheduler(SchedulerInterface):
             self.mixed_prefill_budget.block_size = self.mamba_state_block_size
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
-        # model's prefill into one-state-block forwards. Mixed alignments still
-        # use dense admission in MambaManager, so keep their dense scheduling.
+        # model's prefill into one-state-block forwards. A joint cache boundary
+        # can hold a recurrent state when it aligns with that state's grid.
         coordinator = self.kv_cache_manager.coordinator
         self.mamba_state_retention_interval = (
             self.cache_config.prefix_cache_retention_interval
             if self.need_mamba_block_aligned_split
+            and self.mamba_state_block_size is not None
             and all(spec.mamba_cache_mode == "align" for spec in mamba_specs)
-            and getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
-            == self.mamba_state_block_size
+            and (
+                (
+                    getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
+                    or self.mamba_state_block_size
+                )
+                % self.mamba_state_block_size
+                == 0
+            )
             else None
         )
         # Full-chunk recurrent states need dense boundaries under contention
@@ -485,6 +492,17 @@ class Scheduler(SchedulerInterface):
         self._split_mtp_concurrent_prefill_cap = min(
             self.scheduler_config.split_mtp_prefill_cap,
             self.max_num_scheduled_tokens,
+        )
+        # Preserve full-block (2048-tok) concurrent prefill alignment for
+        # Flash-Next (QSA host-KV / HCX MoE where 2048 tok takes ~250 ms) and
+        # non-hybrid models, while allowing dense hybrid models (e.g. Qwen3.8-27B
+        # where 2048 tok at 64K stalls decode for >700 ms) to step down to
+        # 1024/512 sub-block chunks under mamba_cache_mode="align".
+        _kc = vllm_config.kernel_config
+        self._split_mtp_preserve_block_floor = (
+            not vllm_config.model_config.is_hybrid
+            or bool(getattr(_kc, "qsa_host_kv", False))
+            or bool(getattr(_kc, "sm70_hcx", False))
         )
 
         self.enable_return_routed_experts = (
@@ -663,8 +681,18 @@ class Scheduler(SchedulerInterface):
         end = start + num_new_tokens
         # The rest of the prompt fits this step and no tail checkpoint is
         # wanted: do not split it at the last cacheable (replay) boundary.
-        skip_tail = end >= prefill_end and not getattr(
-            self.cache_config, "mamba_tail_checkpoint", True
+        # However, if `start` is mid-block (e.g. partial prefix cache hit) and
+        # `end` crosses the block boundary, we must still stop at that boundary
+        # so the stale mid-block Mamba state is not cached under a full-block
+        # hash.
+        next_block_boundary = (start // block_size + 1) * block_size
+        crosses_partial_block = (start % block_size != 0) and (
+            end > next_block_boundary
+        )
+        skip_tail = (
+            end >= prefill_end
+            and not crosses_partial_block
+            and not getattr(self.cache_config, "mamba_tail_checkpoint", True)
         )
         if skip_tail:
             last_cache_position = 0
@@ -694,14 +722,12 @@ class Scheduler(SchedulerInterface):
         if retention_interval is None:
             retained_boundaries = [(start // block_size + 1) * block_size]
         else:
+            coordinator = self.kv_cache_manager.coordinator
+            replay_alignment = getattr(coordinator, "lcm_block_size", block_size)
             retained_boundaries = (
                 []
                 if skip_tail
-                else list(
-                    self.kv_cache_manager.coordinator.get_replay_boundaries(
-                        request, block_size
-                    )
-                )
+                else list(coordinator.get_replay_boundaries(request, replay_alignment))
             )
             if retention_interval:
                 retained_boundaries.append(
@@ -820,6 +846,7 @@ class Scheduler(SchedulerInterface):
                 self.phase_separation.begin_phase(phase, _now)
         _split_mtp_both_active = False
         _concurrent_prefill_burst_target = 1024
+        reserved_tail_tokens = 0
         if self._split_mtp_phase_pure and self.phase_separation is None:
             _force_decode = self._split_mtp_force_decode_once
             self._split_mtp_force_decode_once = False
@@ -853,17 +880,21 @@ class Scheduler(SchedulerInterface):
             _has_prefill = _has_running_prefill or _has_waiting
             if _has_decode and _has_prefill:
                 _split_mtp_both_active = True
-                _short_tail_cap = min(512, self._split_mtp_concurrent_prefill_cap // 4)
-                _has_short_tail = any(
-                    0 < prefill_remaining[r.request_id] <= _short_tail_cap
-                    for r in _schedulable_running
-                )
-                if _force_decode or (
-                    self._split_mtp_decode_steps_due > 0 and not _has_short_tail
-                ):
+                if _force_decode or self._split_mtp_decode_steps_due > 0:
                     phase = Phase.DECODE
                 else:
                     phase = Phase.PREFILL
+                    _short_tail_cap = min(
+                        512, self._split_mtp_concurrent_prefill_cap // 4
+                    )
+                    pending_tail_tokens = {
+                        r.request_id: remaining
+                        for r in _schedulable_running
+                        if 0
+                        < (remaining := prefill_remaining[r.request_id])
+                        <= _short_tail_cap
+                    }
+                    reserved_tail_tokens = sum(pending_tail_tokens.values())
                     _max_prefill_computed = max(
                         (
                             r.num_computed_tokens
@@ -872,12 +903,16 @@ class Scheduler(SchedulerInterface):
                         ),
                         default=0,
                     )
-                    # Preserve full-block chunk alignment on large-block hybrid
-                    # KV/state pools (e.g. block_size=2048) so long concurrent
-                    # prefills avoid sub-block 1024/512 fragmentation.
-                    _block_aligned_floor = max(
-                        self.cache_config.block_size,
-                        self.mamba_state_block_size or 0,
+                    # Preserve full-block chunk alignment on Flash-Next / large-block
+                    # non-hybrid pools, while letting dense hybrid models (e.g. 27B)
+                    # step down to 1024/512 chunks at long context to bound stalls.
+                    _block_aligned_floor = (
+                        max(
+                            self.cache_config.block_size,
+                            self.mamba_state_block_size or 0,
+                        )
+                        if self._split_mtp_preserve_block_floor
+                        else 0
                     )
                     if _max_prefill_computed >= 49152:
                         _concurrent_cap = min(
@@ -1043,12 +1078,11 @@ class Scheduler(SchedulerInterface):
         # full pipeline only waits for its round: 8 x 1K 41 vs 34 ms/round).
         # VLLM_V41_LIVE_FILE "dec_ahead" (diagnostic): 2 always two, 0 one.
         dec_mode = v41_live.get("dec_ahead", 1) if self.v41_ahead else 2
+        dec_ahead_max = v41_live.get(
+            "dec_ahead_max", 2 * self.parallel_config.pipeline_parallel_size
+        )
         decoder_limit = 2
-        if dec_mode == 0 or (
-            dec_mode == 1
-            and micro_cap
-            and decoders >= self.parallel_config.pipeline_parallel_size
-        ):
+        if dec_mode == 0 or (dec_mode == 1 and micro_cap and decoders > dec_ahead_max):
             decoder_limit = 1
         active_decoders = sum(
             1 for r in self.running if prefill_remaining[r.request_id] == 0
@@ -1101,6 +1135,8 @@ class Scheduler(SchedulerInterface):
                 and self._v41_inflight.get(r.request_id, 0) < decoder_limit
             )
             ahead_allowed = {rid for _, rid in waiting[:micro_cap]}
+
+        self._v41_prepare_dspark_widths(ahead_allowed, prefill_remaining, phase)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1263,7 +1299,16 @@ class Scheduler(SchedulerInterface):
             # the remainder for the new requests behind them.
             if _sweep_quota > 0 and prefill_remaining.get(request.request_id, 0) == 0:
                 num_new_tokens = min(num_new_tokens, _sweep_quota)
-            num_new_tokens = min(num_new_tokens, token_budget)
+            # Finish admitted short tails in the prefill step they earned.
+            # A long request earlier in FCFS order may otherwise consume the
+            # whole cap repeatedly while those tails keep decoders waiting.
+            step_budget = token_budget
+            if reserved_tail_tokens:
+                tail = pending_tail_tokens.pop(request.request_id, 0)
+                reserved_tail_tokens -= tail
+                if not tail:
+                    step_budget = max(0, step_budget - reserved_tail_tokens)
+            num_new_tokens = min(num_new_tokens, step_budget)
             num_new_tokens = self._balanced_prefill_chunk(
                 request, request.num_computed_tokens, num_new_tokens
             )
@@ -1309,7 +1354,7 @@ class Scheduler(SchedulerInterface):
                     - request.num_tokens
                     - request.num_output_placeholders
                 )
-                if num_scheduled_spec_tokens not in (flat_len, tree_len):
+                if flat_len < num_scheduled_spec_tokens < tree_len:
                     _ddtree_debug_log(
                         "schedule restoring flat req=%s scheduled_spec=%d "
                         "flat_len=%d tree_len=%d num_new_before=%d",
@@ -1321,7 +1366,7 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
-            if num_new_tokens == 0:
+            if num_new_tokens <= 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1518,6 +1563,19 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                # Under async scheduling with multiple steps in flight, do not
+                # resume a preempted request until its stale in-flight steps
+                # have drained; otherwise the returning stale output collides
+                # with the resumed run.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and request.status == RequestStatus.PREEMPTED
+                    and request.num_in_flight_steps > 0
+                ):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1845,6 +1903,40 @@ class Scheduler(SchedulerInterface):
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
+
+        # Deadlock-breaker (#1285): when nothing is running and nothing could
+        # be scheduled this step, deferred/waiting requests holding pre-allocated
+        # GPU KV blocks (not actively in WAITING_FOR_REMOTE_KVS) can starve the
+        # head waiting request indefinitely. Evict the lowest-priority
+        # block-holding waiting request so forward progress is guaranteed.
+        if (
+            not self.running
+            and not num_scheduled_tokens
+            and not preempted_reqs
+            and (self.waiting or self.skipped_waiting)
+        ):
+            victim: Request | None = None
+            for queue in (self.skipped_waiting, self.waiting):
+                for req in reversed(list(queue)):
+                    if req.status != RequestStatus.WAITING_FOR_REMOTE_KVS and any(
+                        bid != 0
+                        for grp in self.kv_cache_manager.get_block_ids(req.request_id)
+                        for bid in grp
+                    ):
+                        victim = req
+                        break
+                if victim is not None:
+                    break
+            if victim is not None:
+                logger.warning_once(
+                    "Breaking waiting-queue KV deadlock (#1285): releasing "
+                    "pre-allocated blocks from deferred request %s so waiting "
+                    "requests can make progress.",
+                    victim.request_id,
+                )
+                self.kv_cache_manager.free(victim)
+                victim.num_computed_tokens = 0
+                victim.status = RequestStatus.WAITING
 
         if (
             self.v41_decode_protect
@@ -2649,6 +2741,13 @@ class Scheduler(SchedulerInterface):
                 request.num_kv_load_outputs_to_discard -= 1
                 continue
 
+            if request.async_tokens_to_discard > 0:
+                # The request was force-preempted in reset_prefix_cache; drop
+                # one stale in-flight async output frame before applying any
+                # speculative rejection rollback to the resumed request.
+                request.async_tokens_to_discard -= 1
+                continue
+
             req_index = model_runner_output.req_id_to_index[req_id]
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
@@ -3017,7 +3116,46 @@ class Scheduler(SchedulerInterface):
                 # in the decoder's KV cache.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
 
-    def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+    def _prefill_chunk_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
+        """Requests whose prompt was still unfinished after this step.
+
+        With pipeline parallelism the next step of a request (its final prompt
+        chunk) can be scheduled before this step's output is applied, and
+        scheduling sets ``request.is_prefill_chunk`` for that later step. Only
+        the step that produced the drafts can say whether they were proposed
+        from an intermediate chunk, whose sampled token is discarded.
+        """
+        computed = {
+            new_req.req_id: new_req.num_computed_tokens
+            for new_req in scheduler_output.scheduled_new_reqs
+        }
+        cached = scheduler_output.scheduled_cached_reqs
+        computed.update(zip(cached.req_ids, cached.num_computed_tokens))
+        chunks: set[str] = set()
+        for req_id, num_computed in computed.items():
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            reached = num_computed + scheduler_output.num_scheduled_tokens.get(
+                req_id, 0
+            )
+            if reached < request.num_prompt_tokens:
+                chunks.add(req_id)
+        return chunks
+
+    def update_draft_token_ids(
+        self,
+        draft_token_ids: DraftTokenIds,
+        scheduler_output: SchedulerOutput | None = None,
+    ) -> None:
+        # scheduler_output: the step that produced these drafts. Pipeline
+        # parallelism passes it, because a later step of the same request may
+        # already be scheduled (see _prefill_chunk_req_ids).
+        chunk_req_ids = (
+            self._prefill_chunk_req_ids(scheduler_output)
+            if scheduler_output is not None
+            else set()
+        )
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -3028,7 +3166,7 @@ class Scheduler(SchedulerInterface):
                 # The request may have been finished. Skip.
                 continue
 
-            if request.is_prefill_chunk:
+            if request.is_prefill_chunk or req_id in chunk_req_ids:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
@@ -3361,11 +3499,9 @@ class Scheduler(SchedulerInterface):
                 self._preempt_request(request, timestamp)
                 # For async scheduling, any output frames already in flight at
                 # preemption time are now stale and must be discarded when they
-                # return. num_output_placeholders is exactly that count: 0 if
-                # the engine has drained (e.g. pause_generation(keep) waited
-                # for idle), 1 for vanilla async mid-step, or 1 + spec/PP frames
-                # otherwise.
-                request.async_tokens_to_discard = request.num_output_placeholders
+                # return. num_in_flight_steps counts exact in-flight frames
+                # (1 per async step, NOT 1 + num_spec_tokens placeholders).
+                request.async_tokens_to_discard = request.num_in_flight_steps
                 request.num_output_placeholders = 0
 
             # Clear scheduled request ids cache. Since we are forcing preemption
@@ -3493,6 +3629,15 @@ class Scheduler(SchedulerInterface):
             num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens
         )
         return spec_decoding_stats
+
+    def _v41_prepare_dspark_widths(
+        self,
+        ahead_allowed: set[str] | None,
+        prefill_remaining: dict[str, int],
+        phase,
+    ) -> None:
+        """Hook for AsyncScheduler V4.1 dynamic DSpark width trimming."""
+        return None
 
     def _on_spec_decode_feedback(
         self,
@@ -3645,20 +3790,30 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
 
-        # KV Connector:: update recv and send status from last step.
+        # KV Connector:: update recv and send status from last step (#1238).
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            req = self.requests[req_id]
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.debug(
+                    "Ignoring late finished_recving for unknown/completed request %s",
+                    req_id,
+                )
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
-            else:
-                assert RequestStatus.is_finished(req.status)
-                self._free_blocks(self.requests[req_id])
+            elif RequestStatus.is_finished(req.status):
+                self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.debug(
+                    "Ignoring late finished_sending for unknown/completed request %s",
+                    req_id,
+                )
+                continue
+            self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,

@@ -399,6 +399,7 @@ def prepare_gptq_linear(
     layer: torch.nn.Module,
     group_size: int,
     interleave_gated_silu: bool = False,
+    symmetric: bool = False,
 ) -> None:
     if group_size not in GPTQ_GROUP_SIZES:
         raise RuntimeError(
@@ -413,7 +414,13 @@ def prepare_gptq_linear(
 
     qweight = unpack_gptq_weight(layer.qweight.data)
     scales = layer.scales.data.to(torch.float16).contiguous()
-    zeros = unpack_gptq_zeros(layer.qzeros.data)
+    # Symmetric GPTQ/AutoRound (is_sym=True) uses implicit zero-point 8 and may
+    # leave layer.qzeros uninitialized or packed with 0x88888888 (#719).
+    zeros = (
+        symmetric_int4_zeros_like(scales)
+        if symmetric
+        else unpack_gptq_zeros(layer.qzeros.data)
+    )
     tm_weight, tm_scales, meta = sm70_ops.uint4_sm70_prepare(
         qweight, scales, zeros, group_size, interleave_gated_silu
     )
@@ -789,6 +796,18 @@ def get_nvfp4_qpn4_dense_workspace(
     """
     elements = max(NVFP4_QPN4_DENSE_WORKSPACE_ELEMENTS, weight.numel() * 2)
     if not temporary:
+        # Share the unified FP16 linear prefill dense workspace with FP8 QPN8
+        # and NVFP4 native routes instead of retaining a second 85-170 MiB
+        # buffer per device (all linear layers execute serially on the model stream).
+        from vllm.model_executor.kernels.linear.qpn.fp8 import (
+            _get_sm70_fp8_prefill_exact_dense_workspace,
+        )
+
+        shared = _get_sm70_fp8_prefill_exact_dense_workspace(
+            weight, min_elements=elements
+        )
+        if shared is not None:
+            return shared
         device_index = weight.device.index
         if device_index is None:
             device_index = torch.accelerator.current_device_index()

@@ -589,6 +589,7 @@ class EngineArgs:
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     disable_cascade_attn: bool = ModelConfig.disable_cascade_attn
     offload_backend: str = OffloadConfig.offload_backend
+    ple_offload: str = OffloadConfig.ple_offload
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -1286,6 +1287,7 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-backend", **offload_kwargs["offload_backend"]
         )
+        offload_group.add_argument("--ple-offload", **offload_kwargs["ple_offload"])
         offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
@@ -1804,19 +1806,14 @@ class EngineArgs:
             pt_load_map_location=self.pt_load_map_location,
         )
 
-    def create_speculative_config(
-        self,
-        target_model_config: ModelConfig,
-        target_parallel_config: ParallelConfig,
-    ) -> SpeculativeConfig | None:
-        """Initializes and returns a SpeculativeConfig object based on
-        `speculative_config`.
-        """
-        for flag, key, value in (
-            ("--spec-method", "method", self.spec_method),
-            ("--spec-model", "model", self.spec_model),
-            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
+    def _merge_cli_spec_flags(self) -> None:
+        """Merge --spec-method/--spec-model/--spec-tokens into speculative_config."""
+        for flag, key, attr in (
+            ("--spec-method", "method", "spec_method"),
+            ("--spec-model", "model", "spec_model"),
+            ("--spec-tokens", "num_speculative_tokens", "spec_tokens"),
         ):
+            value = getattr(self, attr, None)
             if value is None:
                 continue
             if self.speculative_config is None:
@@ -1826,6 +1823,17 @@ class EngineArgs:
                     f"{flag} and --speculative-config['{key}'] are mutually exclusive"
                 )
             self.speculative_config[key] = value
+            setattr(self, attr, None)
+
+    def create_speculative_config(
+        self,
+        target_model_config: ModelConfig,
+        target_parallel_config: ParallelConfig,
+    ) -> SpeculativeConfig | None:
+        """Initializes and returns a SpeculativeConfig object based on
+        `speculative_config`.
+        """
+        self._merge_cli_spec_flags()
 
         if self.speculative_config is None:
             return None
@@ -2126,13 +2134,54 @@ class EngineArgs:
                 )
             )
 
+        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
+        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
+        # resolve it to "half" before ModelConfig validates bfloat16 support.
+        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
+        from vllm.sm70_profiles.auto_profile import (
+            _extract_explicit_cli_flags,
+            resolve_sm70_auto_profile,
+        )
+        from vllm.sm70_profiles.hardware import probe_hardware
+
+        sm70_hw = (
+            probe_hardware(include_native_ops=False)
+            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
+            else None
+        )
+        auto_sm70_dtype = False
+        if (
+            sm70_hw is not None
+            and sm70_hw.is_sm70
+            and envs.VLLM_SM70_AUTO_PROFILE
+            and self.dtype == "auto"
+        ):
+            explicit_flags, _ = _extract_explicit_cli_flags()
+            if "dtype" not in explicit_flags:
+                self.dtype = "half"
+                auto_sm70_dtype = True
+
         model_config = self.create_model_config()
         self.model = model_config.model
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
 
+        self._merge_cli_spec_flags()
         self._check_feature_supported()
+        sm70_auto_report = resolve_sm70_auto_profile(
+            self,
+            model_config,
+            usage_context=usage_context,
+            hardware=sm70_hw,
+        )
+        if auto_sm70_dtype and sm70_auto_report.enabled:
+            sm70_auto_report.applied_defaults["dtype"] = "half"
         self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
+        sm70_admission_report = run_sm70_preflight_admission(
+            self,
+            model_config,
+            hardware=sm70_hw,
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
         if (
@@ -2654,6 +2703,7 @@ class EngineArgs:
 
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
+            ple_offload=self.ple_offload,
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
@@ -2707,6 +2757,9 @@ class EngineArgs:
             parallel_config.tensor_parallel_size,
             policy=config.offload_config.ple,
         )
+
+        config.sm70_auto_profile_report = sm70_auto_report.to_dict()
+        config.sm70_admission_report = sm70_admission_report.to_dict()
 
         return config
 

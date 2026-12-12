@@ -145,11 +145,29 @@ class EngineCore:
 
         self.vllm_config = vllm_config
         if not vllm_config.parallel_config.data_parallel_rank_local:
-            logger.info(
-                "Initializing a V1 LLM engine (v%s) with config: %s",
-                VLLM_VERSION,
-                vllm_config,
+            spec_cfg = vllm_config.speculative_config
+            spec_desc = (
+                f"{spec_cfg.method}(k={spec_cfg.num_speculative_tokens})"
+                if spec_cfg is not None
+                else "none"
             )
+            logger.info(
+                "Initializing a V1 LLM engine (v%s): model=%s, dtype=%s, "
+                "tp=%d, pp=%d, dcp=%d, max_seq_len=%s, kv_cache=%s, "
+                "prefix_cache=%s, chunked_prefill=%s, spec=%s",
+                VLLM_VERSION,
+                vllm_config.model_config.model,
+                vllm_config.model_config.dtype,
+                vllm_config.parallel_config.tensor_parallel_size,
+                vllm_config.parallel_config.pipeline_parallel_size,
+                vllm_config.parallel_config.decode_context_parallel_size,
+                vllm_config.model_config.max_model_len,
+                vllm_config.cache_config.cache_dtype,
+                vllm_config.cache_config.enable_prefix_caching,
+                vllm_config.scheduler_config.enable_chunked_prefill,
+                spec_desc,
+            )
+            logger.debug("Full VllmConfig: %s", vllm_config)
 
         self.log_stats = log_stats
 
@@ -245,11 +263,19 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
-            if vllm_config.scheduler_config.sm70_queue_depth() > 0:
+            if (
+                vllm_config.scheduler_config.sm70_queue_depth() > 0
+                and vllm_config.parallel_config.pipeline_parallel_size <= 1
+            ):
                 logger.info(
                     "SM70 async scheduling queue depth override active: %d",
                     self.batch_queue_size,
                 )
+        # Under PP (> 1), a deferred structured-output batch may have its prior
+        # step behind unrelated steps in batch_queue. Hold the deferred batch
+        # across step_with_batch_queue calls until all earlier steps for its
+        # structured-output requests have been drained and applied.
+        self._deferred_batch: tuple[SchedulerOutput, Future[Any]] | None = None
         self._sm70_async_cpu_trace_step = 0
 
         self.is_ec_consumer = (
@@ -357,6 +383,16 @@ class EngineCore:
         # Initialize kv cache and warmup the execution
         self.model_executor.initialize_from_config(kv_cache_configs)
 
+        # Post-warmup CUDA VMM KV cache expansion (vllm#56492): reclaim unused
+        # post-capture VRAM into extra KV blocks before Scheduler / BlockPool
+        # are constructed, keeping every tensor base VA unchanged (zero
+        # CUDA graph recapture).
+        kv_cache_configs, scheduler_kv_cache_config = (
+            self._maybe_expand_extensible_kv_caches(
+                vllm_config, kv_cache_configs, scheduler_kv_cache_config
+            )
+        )
+
         elapsed = time.time() - start
         compile_time = vllm_config.compilation_config.compilation_time
         encoder_compile_time = vllm_config.compilation_config.encoder_compilation_time
@@ -383,6 +419,64 @@ class EngineCore:
                 elapsed,
             )
         return scheduler_kv_cache_config
+
+    def _maybe_expand_extensible_kv_caches(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_configs: list[KVCacheConfig],
+        scheduler_kv_cache_config: KVCacheConfig,
+    ) -> tuple[list[KVCacheConfig], KVCacheConfig]:
+        if envs.VLLM_EXTENSIBLE_KV_CACHE is False:
+            return kv_cache_configs, scheduler_kv_cache_config
+        try:
+            extra_per_worker: list[int] = self.collective_rpc(
+                "measure_extensible_kv_cache_extra_blocks"
+            )
+        except Exception as exc:
+            logger.debug("Skipping extensible KV cache probe: %s", exc)
+            return kv_cache_configs, scheduler_kv_cache_config
+        if not extra_per_worker:
+            return kv_cache_configs, scheduler_kv_cache_config
+        extra_blocks = int(min(extra_per_worker))
+        if extra_blocks <= 0:
+            return kv_cache_configs, scheduler_kv_cache_config
+
+        applied: list[bool] = self.collective_rpc(
+            "expand_extensible_kv_cache", args=(extra_blocks,)
+        )
+        if not applied or not all(applied):
+            logger.warning(
+                "Extensible KV cache expansion failed on one or more workers; "
+                "rolling back to initial %d blocks.",
+                scheduler_kv_cache_config.num_blocks,
+            )
+            self.collective_rpc("rollback_extensible_kv_cache")
+            return kv_cache_configs, scheduler_kv_cache_config
+
+        old_blocks = scheduler_kv_cache_config.num_blocks
+        reclaimed_bytes_per_worker = 0
+        for cfg in kv_cache_configs:
+            if cfg.num_blocks > 0:
+                delta_bytes = 0
+                for tensor_cfg in cfg.kv_cache_tensors:
+                    bpb = tensor_cfg.size // cfg.num_blocks
+                    tensor_cfg.size += extra_blocks * bpb
+                    delta_bytes += extra_blocks * bpb
+                cfg.num_blocks += extra_blocks
+                reclaimed_bytes_per_worker = max(
+                    reclaimed_bytes_per_worker, delta_bytes
+                )
+        scheduler_kv_cache_config.num_blocks += extra_blocks
+        vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
+        logger.info(
+            "VMM extensible KV cache expanded post-warmup: %d -> %d blocks "
+            "(+%d blocks, +%.2f GiB/GPU, zero CUDA graph recapture).",
+            old_blocks,
+            scheduler_kv_cache_config.num_blocks,
+            extra_blocks,
+            reclaimed_bytes_per_worker / (1 << 30),
+        )
+        return kv_cache_configs, scheduler_kv_cache_config
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_executor.supported_tasks
@@ -705,22 +799,34 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
+        exec_future: Future[Any] | None = None
         scheduler_output = None
-        if self.scheduler.has_requests() and len(batch_queue) < depth:
+        pending_deferred = getattr(self, "_deferred_batch", None)
+        if pending_deferred is not None:
+            deferred_scheduler_output, exec_future = pending_deferred
+            self._deferred_batch = None
+        elif self.scheduler.has_requests() and len(batch_queue) < depth:
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if (
-                (_V41_SKIP_EMPTY or v41_live.get("skip_empty", self._v41_skip))
+                (
+                    _V41_SKIP_EMPTY
+                    or v41_live.get("skip_empty", self._v41_skip)
+                    or self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                )
                 and batch_queue
                 and scheduler_output.total_num_scheduled_tokens == 0
                 and not scheduler_output.finished_req_ids
+                and not getattr(scheduler_output, "preempted_req_ids", None)
                 and not scheduler_output.scheduled_new_reqs
                 and not scheduler_output.kv_block_copies
                 and not scheduler_output.decode_ckpt_mounts
+                and not getattr(scheduler_output, "free_encoder_mm_hashes", None)
+                and getattr(scheduler_output, "kv_connector_metadata", None) is None
             ):
-                # VLLM_V41_PP_MICRO: every schedulable request is in flight.
-                # An empty step would still run on every stage (and drop the
-                # requests from each persistent batch); wait for a result.
+                # Every schedulable request is already in flight in batch_queue.
+                # Skip broadcasting a redundant empty execute_model RPC across
+                # PP stages and drain the pending batch result directly (#852).
                 scheduler_output = None
         if scheduler_output is not None:
             if v41_trace.ENABLED:
@@ -859,43 +965,68 @@ class EngineCore:
             and scheduler_output.total_num_scheduled_tokens > 0
         ):
             # Apply only this step's proposals, after its sampled tokens. A later
-            # in-flight step must not replace or delay these proposals.
+            # in-flight step must not replace or delay these proposals. That
+            # later step may be the request's final prompt chunk: pass this
+            # step's output so drafts proposed from an intermediate chunk are
+            # dropped instead of being scheduled without the prompt's token.
             draft_token_ids = model_output.draft_token_ids
             if draft_token_ids is None:
                 raise RuntimeError(
                     "PP synchronous speculative decoding: missing step drafts"
                 )
-            self.scheduler.update_draft_token_ids(draft_token_ids)
+            self.scheduler.update_draft_token_ids(draft_token_ids, scheduler_output)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
         # re-called. The latter slightly favors TTFT over TPOT/throughput.
         if deferred_scheduler_output:
-            # If we are doing speculative decoding with structured output,
-            # we need to get the draft token ids from the prior step before
-            # we can compute the grammar bitmask for the deferred request.
-            if self.use_spec_decode:
-                if self.async_scheduling or self._v41_micro:
-                    draft_token_ids = self.model_executor.take_draft_token_ids()
-                else:
-                    draft_token_ids = model_output.draft_token_ids
-                if draft_token_ids is None:
-                    raise RuntimeError(
-                        "PP speculative decoding: missing deferred drafts"
-                    )
-                # Update the draft token ids in the scheduler output to
-                # filter out the invalid spec tokens, which will be padded
-                # with -1 and skipped by the grammar bitmask computation.
-                self.scheduler.update_draft_token_ids_in_output(
-                    draft_token_ids, deferred_scheduler_output
+            if self._deferred_structured_still_in_queue(
+                deferred_scheduler_output, batch_queue
+            ):
+                # An earlier step for a structured-output request in this
+                # deferred batch is still queued ahead in batch_queue. Drain it
+                # on the next step before computing grammar bitmasks or sampling.
+                assert exec_future is not None
+                self._deferred_batch = (deferred_scheduler_output, exec_future)
+            else:
+                # If we are doing speculative decoding with structured output,
+                # we need to get the draft token ids from the prior step before
+                # we can compute the grammar bitmask for the deferred request.
+                if self.use_spec_decode:
+                    if self.async_scheduling or self._v41_micro:
+                        draft_token_ids = self.model_executor.take_draft_token_ids()
+                    else:
+                        draft_token_ids = model_output.draft_token_ids
+                    if draft_token_ids is None:
+                        if not self.async_scheduling and not self._v41_micro:
+                            raise RuntimeError(
+                                "PP speculative decoding: missing deferred drafts"
+                            )
+                        if self._has_unresolved_structured_spec(
+                            deferred_scheduler_output
+                        ):
+                            logger.warning(
+                                "PP speculative decoding: missing deferred drafts "
+                                "under async scheduling; continuing without draft "
+                                "token resolution for deferred batch."
+                            )
+                    else:
+                        # Update the draft token ids in the scheduler output to
+                        # filter out the invalid spec tokens, which will be padded
+                        # with -1 and skipped by the grammar bitmask computation.
+                        self.scheduler.update_draft_token_ids_in_output(
+                            draft_token_ids, deferred_scheduler_output
+                        )
+                # We now have the tokens needed to compute the bitmask for the
+                # deferred request. Get the bitmask and call sample tokens.
+                grammar_output = self.scheduler.get_grammar_bitmask(
+                    deferred_scheduler_output
                 )
-            # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+                future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
+                assert exec_future is not None
+                batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         if trace_log:
             logger.info(
@@ -918,6 +1049,52 @@ class EngineCore:
             )
 
         return engine_core_outputs, model_executed
+
+    def _deferred_structured_still_in_queue(
+        self,
+        deferred_output: SchedulerOutput,
+        batch_queue: deque[
+            tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]
+        ],
+    ) -> bool:
+        if not batch_queue:
+            return False
+        requests = getattr(self.scheduler, "requests", None)
+        if requests is None:
+            return False
+        deferred_structured_reqs = {
+            req_id
+            for req_id in deferred_output.num_scheduled_tokens
+            if (req := requests.get(req_id)) is not None and req.use_structured_output
+        }
+        if not deferred_structured_reqs:
+            return False
+        return any(
+            not deferred_structured_reqs.isdisjoint(queued_out.num_scheduled_tokens)
+            for _, queued_out, _ in batch_queue
+        )
+
+    def _has_unresolved_structured_spec(
+        self, scheduler_output: SchedulerOutput
+    ) -> bool:
+        if not (
+            scheduler_output.has_structured_output_requests
+            and scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return False
+        requests = getattr(self.scheduler, "requests", None)
+        if requests is None:
+            return True
+        for req_id, spec in scheduler_output.scheduled_spec_decode_tokens.items():
+            request = requests.get(req_id)
+            if (
+                request is not None
+                and request.use_structured_output
+                and not request.is_finished()
+                and any(token == -1 for token in spec)
+            ):
+                return True
+        return False
 
     def _fill_structured_output_drafts(self, scheduler_output: SchedulerOutput) -> None:
         """Replace draft placeholders with the worker's drafts before the
@@ -1300,6 +1477,9 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
+            self.step_counter = 0
+            self.current_wave = 0
+            self.last_counts = (0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1598,24 +1778,43 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or getattr(self, "_deferred_batch", None) is not None
         )
 
     def is_running(self) -> bool:
         """Returns true if shutdown has not been requested."""
         return self.shutdown_state == EngineShutdownState.RUNNING
 
+    def _maybe_publish_request_counts(self):
+        if not self.publish_dp_lb_stats:
+            return
+
+        # Publish our request counts (if they've changed).
+        counts = self.scheduler.get_request_counts()
+        if counts != self.last_counts:
+            self.last_counts = counts
+            stats = SchedulerStats(
+                *counts, step_counter=self.step_counter, current_wave=self.current_wave
+            )
+            self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
         pin = envs.VLLM_V41_PIN_ENGINE
-        if pin:
+        if pin and hasattr(os, "sched_setaffinity"):
             # VLLM_V41_PIN_ENGINE="c,..." keeps the engine's polling thread off
             # the cores of the workers (see VLLM_V41_PIN_CORES).
             os.sched_setaffinity(0, {int(x) for x in pin.split(",")})
         while self._handle_shutdown():
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            # Publish request counts for non-MoE DP load balancing (#1405).
+            self._maybe_publish_request_counts()
             # 2) Step the engine core and return the outputs.
-            self._process_engine_step()
+            executed = self._process_engine_step()
+            if executed:
+                self.step_counter += 1
+            self._maybe_publish_request_counts()
 
         raise SystemExit
 
@@ -1674,10 +1873,12 @@ class EngineCoreProc(EngineCore):
         # Post-step hook.
         self.post_step(model_executed)
 
-        # If no model execution happened but there is still scheduler work
-        # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
-        # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        # If no model execution happened AND no outputs were produced by a
+        # popped in-flight batch (e.g. WAITING_FOR_REMOTE_KVS or delayed KV
+        # connector frees), yield the GIL briefly for background transfer
+        # threads. Skip the 1ms sleep when a popped PP batch just produced
+        # outputs (#852).
+        if not model_executed and not outputs and self.scheduler.has_requests():
             time.sleep(0.001)
 
         return model_executed

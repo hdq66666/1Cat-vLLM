@@ -37,6 +37,13 @@ from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
+_FLOAT8_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+)
+
 DEFAULT_VOCAB_PADDING_SIZE = 64
 logger = init_logger(__name__)
 
@@ -158,6 +165,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             return
 
         maybe_prepare_sm70_lm_head_top1(layer)
+        from vllm.model_executor.layers.sm70_uva_embedding import (
+            maybe_offload_sm70_uva_embedding,
+        )
+
+        maybe_offload_sm70_uva_embedding(layer)
 
     def apply(
         self,
@@ -173,6 +185,14 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        host_ptr = getattr(layer, "_sm70_uva_host_weight_ptr_gpu", None)
+        if host_ptr is not None:
+            return torch.ops.vllm.sm70_uva_embedding(
+                input_,
+                host_ptr,
+                int(layer._sm70_uva_vocab_rows),
+                int(layer._sm70_uva_hidden_size),
+            )
         return F.embedding(input_, layer.weight)
 
 
@@ -557,6 +577,15 @@ class VocabParallelEmbedding(PluggableLayer):
             if output_dim is not None:
                 shape[output_dim] = self.num_embeddings_per_partition
             param.materialize(tuple(shape), dtype=loaded_weight.dtype)
+        elif (
+            loaded_weight.dtype in _FLOAT8_DTYPES and param.dtype not in _FLOAT8_DTYPES
+        ):
+            raise ValueError(
+                f"{self.prefix or type(self).__name__}: the checkpoint stores a "
+                f"{loaded_weight.dtype} weight, but the layer was built unquantized "
+                f"({param.dtype}). The quantization config leaves it out while "
+                "the checkpoint quantizes it."
+            )
 
         # If parameter does not have output dim, then it should
         # be copied onto all gpus (e.g. g_idx for act_order gptq).
@@ -635,12 +664,41 @@ class VocabParallelEmbedding(PluggableLayer):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return _maybe_sm70_lm_head_top1(self, hidden_states, bias)
 
+    def maybe_get_sm70_dflash2_draft_topk(
+        self,
+        hidden_states: torch.Tensor,
+        selector_k: int,
+        bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        bounded_ref = getattr(self, "_sm70_bounded_head_ref", None)
+        bounded = bounded_ref() if bounded_ref is not None else None
+        if bounded is not None and hasattr(
+            bounded, "maybe_get_sm70_dflash2_draft_topk"
+        ):
+            result = bounded.maybe_get_sm70_dflash2_draft_topk(
+                hidden_states, selector_k, bias
+            )
+            if result is not None:
+                return result
+        return self.maybe_get_sm70_dflash2_top20(hidden_states, selector_k, bias)
+
     def maybe_get_sm70_dflash2_top20(
         self,
         hidden_states: torch.Tensor,
         selector_k: int,
         bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        bounded_ref = getattr(self, "_sm70_bounded_head_ref", None)
+        bounded = bounded_ref() if bounded_ref is not None else None
+        # Only delegate small-k probes (<= 24) to bounded QPN8 certification;
+        # wide k=64 probes (T>0 compact target rejection) are much faster via
+        # dense FP16 lm_head + compact_half_topk(64).
+        if bounded is not None and selector_k <= 24:
+            result = bounded.maybe_get_sm70_dflash2_top20(
+                hidden_states, selector_k, bias
+            )
+            if result is not None:
+                return result
         return _maybe_sm70_dflash2_lm_head_top20(self, hidden_states, selector_k, bias)
 
     def extra_repr(self) -> str:

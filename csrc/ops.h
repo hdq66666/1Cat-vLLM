@@ -269,6 +269,13 @@ void fp8_qpn8_hc_dispatch_sm70_out(
     int64_t dense_weight_ptr, torch::Tensor xn, torch::Tensor down_codes,
     torch::Tensor down_scales, torch::Tensor up_codes, torch::Tensor up_scales);
 
+std::vector<torch::Tensor> int4_qpn4_prepare_sm70(torch::Tensor qweight,
+                                                  torch::Tensor scales);
+
+void int4_qpn4_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
+                             torch::Tensor codes, torch::Tensor group_scales,
+                             int64_t split_k);
+
 std::vector<torch::Tensor> nvfp4_qpn4_prepare_sm70(torch::Tensor qweight,
                                                    torch::Tensor scales);
 
@@ -342,6 +349,20 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
                          torch::Tensor y_slots, bool x_slot_major,
                          int64_t num_tokens, int64_t splitk, int64_t nacc,
                          int64_t scale_mode);
+
+void skinny_moe_qpn_prefill_sm70(
+    torch::Tensor output, torch::Tensor x, torch::Tensor topk_ids,
+    torch::Tensor topk_weights, torch::Tensor w1_codes, torch::Tensor w1_scales,
+    torch::Tensor g1, torch::Tensor w2_codes, torch::Tensor w2_scales,
+    torch::Tensor g2, torch::Tensor ws_counts, torch::Tensor ws_offsets,
+    torch::Tensor ws_cursors, torch::Tensor ws_sorted_tok,
+    torch::Tensor ws_sorted_wt, torch::Tensor ws_tile_exp,
+    torch::Tensor ws_tile_start, torch::Tensor ws_tile_count,
+    torch::Tensor ws_num_tiles, torch::Tensor ws_act,
+    torch::Tensor ws_accum_f32, int64_t scale_mode,
+    std::optional<torch::Tensor> shared_out = std::nullopt,
+    std::optional<torch::Tensor> shared_gate_logits = std::nullopt,
+    bool scale_0125 = false, double swiglu_limit = 0.0);
 
 void nvfp4_qpn2_gated_sm70_out(torch::Tensor out, torch::Tensor input,
                                torch::Tensor codes, torch::Tensor scales,
@@ -1018,6 +1039,7 @@ std::vector<torch::Tensor> gguf_dmv13_decode_pack(torch::Tensor raw,
                                                   int64_t gtype,
                                                   int64_t num_threads);
 void ple_fast_lane_stop(int64_t handle);
+void ple_fast_lane_publish_seq(torch::Tensor request, int64_t seq);
 
 void gguf_lattice_dequantize_sm70_out(torch::Tensor out, torch::Tensor weight,
                                       torch::Tensor stats, int64_t source_type,
@@ -1153,6 +1175,19 @@ void sm70_hcx_out(
     int64_t ofmt, std::optional<torch::Tensor> gz,
     std::optional<torch::Tensor> gw, double geps,
     std::optional<torch::Tensor> gscr, bool local_schedule);
+
+void sm70_hcx_init_sentinel_ar(int64_t ar_ptr, int64_t num_bytes);
+
+void sm70_hcx_h2048_1hop_out(
+    torch::Tensor p0, std::optional<torch::Tensor> p1, torch::Tensor res,
+    torch::Tensor inj, torch::Tensor nw, double eps, torch::Tensor wd_q8,
+    torch::Tensor wd_sc, torch::Tensor wu_q8, torch::Tensor wu_sc,
+    torch::Tensor res_out, torch::Tensor blk_out, torch::Tensor inj_out,
+    torch::Tensor sq, torch::Tensor dpart, torch::Tensor bar, torch::Tensor seq,
+    std::vector<int64_t> ar, std::vector<int64_t> lora, std::vector<int64_t> hb,
+    int64_t rank, std::optional<torch::Tensor> ox,
+    std::optional<torch::Tensor> ocodes, std::optional<torch::Tensor> oscale,
+    int64_t ofmt, bool ar_prepushed);
 
 void sm70_dmv13_out(torch::Tensor x, std::vector<torch::Tensor> codes,
                     std::vector<torch::Tensor> high,

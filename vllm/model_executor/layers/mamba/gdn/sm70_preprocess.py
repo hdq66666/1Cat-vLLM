@@ -142,18 +142,29 @@ def conv_gate_zero(
         channel_tile = 128 if batch * channels >= 16384 else 64
     if num_warps is None:
         num_warps = 4
-    assert 1 <= tokens <= 8 and channels > 0 and qkv.stride(1) == 1
+    assert 1 <= tokens <= 16 and channels > 0 and qkv.stride(1) == 1
     assert qkv.dtype == state.dtype == weight.dtype == torch.float16
     assert weight.shape == (channels, 4)
     assert core_out.shape == (rows, heads, 128) and core_out.is_contiguous()
     assert 0 < value_width <= channels
     assert state.shape[1] == channels and state.shape[2] >= tokens + 2
-    assert (
-        a.shape == b.shape == (rows, heads) and a.is_contiguous() and b.is_contiguous()
-    )
+    assert a.shape == b.shape == (rows, heads) and a.stride(1) == 1 and b.stride(1) == 1
+    if compute_gating:
+        assert a.is_contiguous() and b.is_contiguous()
     assert a_log.shape == bias.shape == (heads,)
     assert state_indices.shape == accepted.shape == (batch,)
     assert cu.shape == (batch + 1,) and accepted.is_contiguous() and cu.is_contiguous()
+    if (
+        not compute_gating
+        and state_indices.dtype == torch.int32
+        and accepted.dtype == torch.int32
+        and cu.dtype == torch.int32
+        and hasattr(torch.ops._C, "sm70_gdn_causal_conv1d_spec_out")
+    ):
+        torch.ops._C.sm70_gdn_causal_conv1d_spec_out(
+            qkv, weight, state, state_indices, accepted, cu, core_out
+        )
+        return qkv, None, None
     # Match causal_conv1d_update: speculative history uses width-1 plus
     # tokens-1 entries even when the physical cache has a longer stride.
     if compute_gating:

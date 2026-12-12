@@ -302,6 +302,78 @@ def build_app(
     return app
 
 
+def _apply_sm70_frontend_defaults(
+    args: Namespace,
+    vllm_config: Any,
+    renderer: Any,
+    resolved_chat_template: str | None,
+) -> None:
+    """Apply zero-config SM70 frontend defaults for Qwen3.5/3.8 Agent & cache UX."""
+    if not envs.VLLM_SM70_AUTO_PROFILE:
+        return
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return
+    cap = current_platform.get_device_capability()
+    if cap is None or (cap.major, cap.minor) != (7, 0):
+        return
+
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    if (
+        not getattr(args, "enable_prompt_tokens_details", False)
+        and cache_cfg is not None
+        and getattr(cache_cfg, "enable_prefix_caching", False)
+    ):
+        args.enable_prompt_tokens_details = True
+        logger.info(
+            "SM70 auto-profile: enabled enable_prompt_tokens_details=True "
+            "for prefix cache telemetry."
+        )
+
+    if not getattr(args, "enable_auto_tool_choice", False) and not getattr(
+        args, "tool_call_parser", None
+    ):
+        model_cfg = getattr(vllm_config, "model_config", None)
+        archs = set(getattr(model_cfg, "architectures", ()) or ())
+        if any("inkling" in a.lower() for a in archs):
+            args.enable_auto_tool_choice = True
+            args.tool_call_parser = "inkling"
+            logger.info(
+                "SM70 auto-profile: enabled enable_auto_tool_choice=True "
+                "with tool_call_parser='inkling' for Inkling2 model."
+            )
+        elif archs & {
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5ForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }:
+            tpl_str = resolved_chat_template or ""
+            if not tpl_str and renderer is not None:
+                tok = getattr(renderer, "tokenizer", None)
+                tpl_str = str(
+                    getattr(tok, "chat_template", None)
+                    or getattr(getattr(tok, "tokenizer", None), "chat_template", None)
+                    or ""
+                )
+            is_qwen4_moe = bool(
+                archs & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
+            )
+            if ("<tool_call>" in tpl_str and "<function=" in tpl_str) or (
+                is_qwen4_moe and not tpl_str
+            ):
+                args.enable_auto_tool_choice = True
+                args.tool_call_parser = "qwen3_coder"
+                logger.info(
+                    "SM70 auto-profile: enabled enable_auto_tool_choice=True "
+                    "with tool_call_parser='qwen3_coder' for Qwen3/4 XML "
+                    "tool-call template."
+                )
+
+
 async def init_app_state(
     engine_client: EngineClient,
     state: State,
@@ -355,7 +427,52 @@ async def init_app_state(
 
     await collect_worker_reports(engine_client, vllm_config)
     state.args = args
+
+    from vllm.entrypoints.serve.sm70.status_monitor import OneCatStatusMonitor
+    from vllm.entrypoints.serve.sm70.studio_launcher import CompanionStudioManager
+    from vllm.sm70_profiles.summary import format_sm70_ready_banner
+
+    status_monitor = OneCatStatusMonitor(vllm_config)
+    status_monitor.start()
+    state.onecat_status_monitor = status_monitor
+
+    studio_mgr = CompanionStudioManager()
+    api_key_list = [
+        k for k in (getattr(args, "api_key", None) or [envs.VLLM_API_KEY]) if k
+    ]
+    studio_url = studio_mgr.start(
+        vllm_host=getattr(args, "host", None),
+        vllm_port=int(getattr(args, "port", None) or 8000),
+        model_path=str(args.model),
+        served_model_name=str(served_model_names[0]),
+        api_key=api_key_list[0] if api_key_list else None,
+        requested_studio_port=getattr(args, "studio_port", None),
+        disabled=bool(getattr(args, "disable_studio", False)),
+    )
+    state.onecat_studio_manager = studio_mgr
+    state.onecat_studio_url = studio_url
+    state.onecat_studio_port = studio_mgr.port
+
+    if getattr(vllm_config, "sm70_auto_profile_report", None) or (
+        getattr(vllm_config, "sm70_acceleration_report", None) or {}
+    ).get("sm70"):
+        logger.info(
+            "\n%s",
+            format_sm70_ready_banner(
+                vllm_config,
+                host=getattr(args, "host", None),
+                port=getattr(args, "port", None),
+                studio_url=studio_url,
+                studio_status=studio_mgr.status,
+            ),
+        )
     resolved_chat_template = load_chat_template(args.chat_template)
+    _apply_sm70_frontend_defaults(
+        args,
+        vllm_config,
+        engine_client.renderer,
+        resolved_chat_template,
+    )
 
     # Merge default_mm_loras into the static lora_modules
     default_mm_loras = (
@@ -461,6 +578,12 @@ async def init_render_app_state(
 
     renderer = renderer_from_config(vllm_config)
     resolved_chat_template = load_chat_template(args.chat_template)
+    _apply_sm70_frontend_defaults(
+        args,
+        vllm_config,
+        renderer,
+        resolved_chat_template,
+    )
 
     state.openai_serving_render = OpenAIServingRender(
         model_config=vllm_config.model_config,

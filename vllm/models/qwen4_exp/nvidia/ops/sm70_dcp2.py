@@ -24,8 +24,10 @@ _O_SLOT_WORDS = DCP2_MAX_M * DCP2_H_LOCAL * (DCP2_DIM + 1)
 _Q_BYTES = 2 * _Q_SLOT_WORDS * 8
 _O_BYTES = 2 * _O_SLOT_WORDS * 8
 # Bulk 16B P2P slots + 256B sync footer for prefill (arbitrary M > 64).
+# Size _O_BULK_BYTES for FP32 partial_out (DCP2_DIM * 4 + 4) so both FP32 and
+# FP16 bulk combine paths fit within the IPC allocation without OOB access.
 _Q_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * DCP2_DIM * 2 + 256
-_O_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * (DCP2_DIM * 2 + 4) + 256
+_O_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * (DCP2_DIM * 4 + 4) + 256
 
 
 class Sm70Dcp2Runtime:
@@ -98,9 +100,19 @@ class Sm70Dcp2Runtime:
         dist.all_gather_object(admitted, ok, group=group)
         if not all(admitted):
             self.reason = "direct_nvlink_p2p_unavailable"
+            logger.warning_once(
+                "SM70 NVLink P2P fused DCP=2 disabled (%s); falling back to NCCL A2A.",
+                self.reason,
+            )
             return
 
         self.bulk_enabled = has_sm70_flashnext_prefill_ops()
+        self.has_fused_prep_write = hasattr(
+            torch.ops.vllm_sm70_qsa_device, "prep_write_dcp2_q"
+        )
+        self.has_fused_merge_combine = hasattr(
+            torch.ops.vllm_sm70_qsa_device, "dcp2_merge_combine_gate"
+        ) and hasattr(torch.ops.vllm_sm70_qsa_device, "run_hot_fp8_partial")
         total = (
             _Q_BYTES
             + _O_BYTES
@@ -124,7 +136,7 @@ class Sm70Dcp2Runtime:
                 self.my_o_bulk_ptr = self.my_q_bulk_ptr + _Q_BULK_BYTES
                 self.peer_o_bulk_ptr = self.peer_q_bulk_ptr + _Q_BULK_BYTES
                 self.q_bulk_seq = torch.zeros(2, dtype=torch.int32, device=device)
-                self.o_bulk_seq = torch.zeros(2, dtype=torch.int32, device=device)
+                self.o_bulk_seq = torch.zeros(4, dtype=torch.int32, device=device)
             self._bulk_gathered_q: torch.Tensor | None = None
             self._bulk_local_positions: torch.Tensor | None = None
             self._bulk_local_lengths: torch.Tensor | None = None
@@ -203,6 +215,55 @@ class Sm70Dcp2Runtime:
         )
         return gq, lp, ll
 
+    def prep_write_q(
+        self,
+        raw_qkv: torch.Tensor,
+        rope_pos: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        key_out: torch.Tensor,
+        slots: torch.Tensor,
+        state,
+        logical_positions: torch.Tensor,
+        lengths: torch.Tensor,
+        interleave: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m = raw_qkv.shape[0]
+        b = lengths.shape[0]
+        gq = self.gathered_q[:m]
+        lp = self.local_positions[:m]
+        ll = self.local_lengths[:b]
+        torch.ops.vllm_sm70_qsa_device.prep_write_dcp2_q(
+            raw_qkv,
+            rope_pos,
+            cos_sin_cache,
+            q_norm_weight,
+            k_norm_weight,
+            eps,
+            key_out,
+            slots,
+            state.history,
+            state.scales,
+            state.tags,
+            state.page_slots,
+            state.hot_values,
+            state.hot_scales if state.hot_fp8 else None,
+            state.epoch,
+            gq,
+            logical_positions.contiguous(),
+            lengths.contiguous(),
+            lp,
+            ll,
+            self.my_q_ptr,
+            self.peer_q_ptr,
+            self.q_seq,
+            self.dcp_rank,
+            int(interleave),
+        )
+        return gq, lp, ll
+
     def q_prep_any_m(
         self,
         query: torch.Tensor,
@@ -213,24 +274,39 @@ class Sm70Dcp2Runtime:
         m = query.shape[0]
         b = lengths.shape[0]
         device = query.device
-        if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < m:
-            cap = max(m, DCP2_BULK_M)
-            self._bulk_gathered_q = torch.empty(
-                (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+        if torch.cuda.is_current_stream_capturing():
+            # Allocate inside the active graph pool without mutating eager
+            # scratch caches, so post-capture eager calls never reference
+            # graph-private memory.
+            gq = torch.empty(
+                (m, 2 * DCP2_H_LOCAL, DCP2_DIM),
                 dtype=torch.float16,
                 device=device,
             )
-            self._bulk_local_positions = torch.empty(
-                (cap,), dtype=torch.int64, device=device
-            )
-        if self._bulk_local_lengths is None or self._bulk_local_lengths.shape[0] < b:
-            self._bulk_local_lengths = torch.empty(
-                (max(b, 128),), dtype=torch.int32, device=device
-            )
-        assert self._bulk_local_positions is not None
-        gq = self._bulk_gathered_q[:m]
-        lp = self._bulk_local_positions[:m]
-        ll = self._bulk_local_lengths[:b]
+            lp = torch.empty((m,), dtype=torch.int64, device=device)
+            ll = torch.empty((b,), dtype=torch.int32, device=device)
+        else:
+            if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < m:
+                cap = max(m, DCP2_BULK_M)
+                self._bulk_gathered_q = torch.empty(
+                    (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                    dtype=torch.float16,
+                    device=device,
+                )
+                self._bulk_local_positions = torch.empty(
+                    (cap,), dtype=torch.int64, device=device
+                )
+            if (
+                self._bulk_local_lengths is None
+                or self._bulk_local_lengths.shape[0] < b
+            ):
+                self._bulk_local_lengths = torch.empty(
+                    (max(b, 128),), dtype=torch.int32, device=device
+                )
+            assert self._bulk_local_positions is not None
+            gq = self._bulk_gathered_q[:m]
+            lp = self._bulk_local_positions[:m]
+            ll = self._bulk_local_lengths[:b]
         torch.ops.vllm_sm70_fn_prefill.dcp2_q_prep_any_m(
             query,
             gq,
@@ -256,6 +332,26 @@ class Sm70Dcp2Runtime:
         torch.ops.vllm_sm70_qsa_device.dcp2_combine_gate(
             partial_output,
             partial_lse,
+            gate,
+            output,
+            self.my_o_ptr,
+            self.peer_o_ptr,
+            self.o_seq,
+            self.dcp_rank,
+        )
+
+    def merge_combine_gate(
+        self,
+        partial: torch.Tensor,
+        state: torch.Tensor,
+        splits: int,
+        gate: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        torch.ops.vllm_sm70_qsa_device.dcp2_merge_combine_gate(
+            partial,
+            state,
+            int(splits),
             gate,
             output,
             self.my_o_ptr,

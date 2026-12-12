@@ -241,14 +241,28 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         if PRECOMPUTED_GATING:
-            b_g = tl.load(p_a).to(tl.float32)
+            b_g = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
             b_beta = tl.load(p_b).to(tl.float32)
         else:
             b_b = tl.load(p_b).to(tl.float32)
 
             # If the model is loaded in fp16, without the .float() here, A
             # might be -inf.
-            x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+            a_val = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
+            dt_val = (
+                tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_dt_bias).to(tl.float32)
+            )
+            x = a_val + dt_val
             softplus_x = tl.where(
                 beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
             )
@@ -321,7 +335,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             p_v += HV * V
         p_o += HV * V
         p_b += HV
-        p_a += HV
+        p_a += HV * K if IS_KDA else HV
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -707,6 +721,60 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    if (
+        K == 128
+        and V == 128
+        and HV % H == 0
+        and not quantize_state_each_step
+        and stride_indices_tok == 1
+        and initial_state.dtype == torch.float32
+        and initial_state.stride(1) == 128 * 128
+        and initial_state.stride(2) == 128
+        and initial_state.stride(3) == 1
+        and initial_state.data_ptr() % 16 == 0
+        and mixed_qkv.dtype == torch.float16
+        and out.dtype == torch.float16
+        and out.is_contiguous()
+        and qkv_stride % 4 == 0
+        and mixed_qkv.data_ptr() % 8 == 0
+        and cu_seqlens.dtype == torch.int32
+        and cu_seqlens.is_contiguous()
+        and ssm_state_indices.dtype == torch.int32
+        and (
+            num_accepted_tokens is None
+            or (
+                num_accepted_tokens.dtype == torch.int32
+                and num_accepted_tokens.is_contiguous()
+            )
+        )
+        and kernel_a.dtype == kernel_b.dtype
+        and kernel_a.dtype in (torch.float16, torch.float32)
+        and mixed_qkv.is_cuda
+        and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
+        and hasattr(torch.ops._C, "sm70_gdn_delta_rule_mixed_qkv_out")
+    ):
+        torch.ops._C.sm70_gdn_delta_rule_mixed_qkv_out(
+            out,
+            final_state,
+            mixed_qkv,
+            kernel_a,
+            kernel_b,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            H,
+            HV,
+            float(scale),
+            float(beta),
+            float(threshold),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_precomputed_gating),
+            bool(quantize_beta),
+        )
+        return out, final_state
+
     BK = triton.next_power_of_2(K)
     BV, num_warps, num_stages = _select_fused_sigmoid_launch(
         V,
@@ -737,7 +805,7 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         BV = 2
     if (
         N == 1
-        and 1 <= T <= 8
+        and 1 <= T <= 16
         and (H, HV, K, V) == (4, 12, 128, 128)
         and (BV, num_warps) == (8, 1)
         and match_recurrent_schedule
@@ -760,7 +828,7 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     if (
         2 <= N <= 32
         and T % N == 0
-        and 1 <= T // N <= 8
+        and 1 <= T // N <= 16
         and (H, HV, K, V) == (4, 12, 128, 128)
         and (BV, num_warps) == ((16, 1) if N < 4 else (32, 1))
         and match_recurrent_schedule

@@ -88,7 +88,9 @@ class ExecutionPolicy(BaseExecutionPolicy):
 class GraphPolicy(ExecutionPolicy):
     """Execution policy owned by compilation_config.runtime."""
 
-    legacy_inputs: dict[str, str | None] = Field(default_factory=dict, init=False)
+    legacy_inputs: dict[str, str | None] = Field(
+        default_factory=dict, init=False, repr=False
+    )
     """Original graph inputs for existing native parser projections."""
     decode_partition: int | None = Field(default=None, init=False)
     """Parsed partition override; None retains dynamic context selection."""
@@ -289,13 +291,13 @@ class LayerExecutionPolicy(ExecutionPolicy):
     """Retain the independent SM70 shared-expert overlap rollback."""
     ple_spec_conv: bool | None = None
     """Retain the existing PLE MTP convolution and state-commit kernel."""
-    ple_prefill_conv: bool = False
+    ple_prefill_conv: bool | None = None
     """Use the FP16 PLE prefill convolution without a padded history."""
-    hc_prefill_sequence_parallel: bool = False
+    hc_prefill_sequence_parallel: bool | None = None
     """Partition prefill residual rows across TP before HC projection."""
     hc_mtp_prefill_sequence_parallel: bool = False
     """Partition qualified Q8_0 MTP prefill HC rows; keep expert reductions."""
-    hc_prefill_peer_norm: bool = False
+    hc_prefill_peer_norm: bool | None = None
     """Fuse qualified row-owned HC reduction/norm through full-mesh NVLink."""
     quant_backend: Literal["auto", "marlin", "turbomind"] | None = None
     """Shared pre-Ampere quantization backend; format flags retain their gates."""

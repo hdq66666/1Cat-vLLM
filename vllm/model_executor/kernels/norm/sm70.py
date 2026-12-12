@@ -221,6 +221,35 @@ def _sm70_dflash2_gemma_fused_add_rms_boundary(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] < 256
+        and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
+        and x.dtype == torch.float16
+        and residual.dtype == torch.float32
+        and weight.dtype in (torch.float16, torch.float32)
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and hasattr(torch.ops._C, "sm70_local_gemma_fused_add_rms_norm_out")
+    ):
+        normalized_out = torch.empty_like(x)
+        residual_out = torch.empty_like(residual)
+        torch.ops._C.sm70_local_gemma_fused_add_rms_norm_out(
+            normalized_out,
+            residual_out,
+            x,
+            residual,
+            weight,
+            variance_epsilon,
+        )
+        return normalized_out, residual_out
     return _sm70_dflash2_gemma_fused_add_rms_norm(x, residual, weight, variance_epsilon)
 
 
@@ -299,6 +328,35 @@ def _sm70_gemma_fused_add_rms_norm_eager(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] < 256
+        and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
+        and x.dtype == torch.float16
+        and residual.dtype == torch.float32
+        and weight.dtype in (torch.float16, torch.float32)
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and hasattr(torch.ops._C, "sm70_local_gemma_fused_add_rms_norm_out")
+    ):
+        normalized_out = torch.empty_like(x)
+        residual_out = torch.empty_like(residual)
+        torch.ops._C.sm70_local_gemma_fused_add_rms_norm_out(
+            normalized_out,
+            residual_out,
+            x,
+            residual,
+            weight,
+            variance_epsilon,
+        )
+        return normalized_out, residual_out
     orig_dtype = x.dtype
     gemma_weight = weight.float() + 1.0
     x = x.float() + residual.float() if orig_dtype == torch.float16 else x + residual
@@ -313,12 +371,9 @@ def _sm70_gemma_fused_add_rms_norm_eager_fake(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _sm70_gemma_fused_add_rms_norm_eager(
-        x,
-        residual,
-        weight,
-        variance_epsilon,
-    )
+    del weight, variance_epsilon
+    res_dtype = torch.float32 if x.dtype == torch.float16 else residual.dtype
+    return torch.empty_like(x), torch.empty_like(residual, dtype=res_dtype)
 
 
 def _sm70_gemma_long_prefill_fused_add_rms_norm(
@@ -392,8 +447,12 @@ def use_long_prefill_fused(
     x: torch.Tensor,
     residual: torch.Tensor | None,
 ) -> bool:
+    # Do not trace the opaque long-prefill custom op into torch.compile graphs:
+    # warmup traces at MNBT >= 256, which would freeze out Inductor's fused
+    # decode Gemma RMSNorm kernel for M < 256 (#1658).
     return (
         policy.gemma_long_prefill_fused
+        and not torch.compiler.is_compiling()
         and residual is not None
         and x.is_cuda
         and current_platform.is_device_capability(70)

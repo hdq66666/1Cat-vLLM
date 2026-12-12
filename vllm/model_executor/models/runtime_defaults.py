@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config.execution_policy_base import ExecutionPolicy
 
 from typing import Any
 
@@ -21,6 +22,15 @@ from vllm.config.sm70_dflash2 import (
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _enable_prefill_default(policy: ExecutionPolicy, field: str) -> None:
+    if getattr(policy, field) is None:
+        setattr(policy, field, True)
+        policy.sources[field] = "default:model.prefill"
+    else:
+        policy.sources.setdefault(field, "typed")
+
 
 _SM70_DFLASH2_VERIFIER_DEFAULTS = SM70_DFLASH2_VERIFIER_DEFAULTS
 
@@ -118,8 +128,13 @@ def _is_sm70_qwen38_decode_compile_contract(
     architectures = set(getattr(model_config, "architectures", ()) or ())
     # The vision tower only feeds prefill embeddings; decode steps run the
     # same text backbone, so the lane covers the wrapper with or without it.
-    supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        "Qwen4ExpForConditionalGeneration" in architectures
+    supported_architecture = bool(
+        architectures & {"Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM"}
+    ) or (
+        bool(
+            architectures
+            & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+        )
         and getattr(model_config, "multimodal_config", None) is not None
     )
     return bool(
@@ -330,9 +345,11 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
                     "Qwen3_5ForConditionalGeneration",
                     "Qwen4ExpForCausalLM",
                     "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForCausalLM",
+                    "Qwen4MoeForConditionalGeneration",
                 }
                 and getattr(cfg.model_config, "dtype", None) == torch.float16
-                and getattr(hf_text, "hidden_size", None) in (2560, 5120)
+                and getattr(hf_text, "hidden_size", None) in (2048, 2560, 5120)
                 and cfg.parallel_config.pipeline_parallel_size == 1
                 and not cfg.parallel_config.enable_dbo
             ):
@@ -343,25 +360,56 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
         }
     if phase == "collectives":
         args = (cfg.model_config, cfg.speculative_config, cfg.parallel_config)
-        if is_sm70 and (
-            _is_sm70_mtp_verifier_contract(*args)
-            or _is_sm70_qwen35_collective_contract(
-                cfg.model_config, cfg.parallel_config
+        is_qwen35_collective = _is_sm70_qwen35_collective_contract(
+            cfg.model_config, cfg.parallel_config
+        )
+        is_qwen35_tp8_gemma_native = (
+            cfg.model_config is not None
+            and bool(
+                set(getattr(cfg.model_config, "architectures", ()) or ())
+                & {
+                    "Qwen3_5ForConditionalGeneration",
+                    "Qwen3_5ForCausalLM",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                }
             )
-        ):
+            and getattr(cfg.model_config, "dtype", None) == torch.float16
+            and getattr(
+                getattr(cfg.model_config, "hf_text_config", None),
+                "hidden_size",
+                None,
+            )
+            == 5120
+            and getattr(cfg.parallel_config, "tensor_parallel_size", 0) == 8
+            and getattr(cfg.parallel_config, "pipeline_parallel_size", 0) == 1
+        )
+        if is_sm70 and (_is_sm70_mtp_verifier_contract(*args) or is_qwen35_collective):
             # The model's opaque FP32-residual norm has the same contract on
             # every admitted shard. The pass checks the active communicator;
             # explicit typed/legacy overrides keep their normal precedence.
             defaults.setdefault("VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION", "1")
+        if is_sm70 and (
+            _is_sm70_mtp_verifier_contract(*args)
+            or is_qwen35_collective
+            or is_qwen35_tp8_gemma_native
+        ):
             compile_graph = getattr(
                 cfg.compilation_config.runtime, "compile_graph", None
             )
             if compile_graph is not False:
                 defaults.setdefault("VLLM_SM70_GEMMA_RMS_NORM_COMPILE_NATIVE", "1")
-        if is_sm70 and _is_sm70_mtp_verifier_contract(*args):
+        if is_sm70 and (
+            _is_sm70_mtp_verifier_contract(*args)
+            or (
+                cfg.speculative_config is not None
+                and cfg.speculative_config.method == "mtp"
+                and cfg.parallel_config.pipeline_parallel_size == 1
+            )
+        ):
             # Keep M=1..B draft graphs independent of verifier query width so
             # single-request draft steps run at exact M=1 instead of M=q and
-            # concurrent draft steps capture up to max_num_seqs.
+            # concurrent draft steps capture up to max_num_seqs (#1323).
             defaults.setdefault("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
         _configure_sm70_glm5_dflash_tp4_push_allreduce(
             *args, is_sm70=is_sm70, defaults=defaults
@@ -379,27 +427,28 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
             and _is_sm70_qwen38_decode_compile_contract(
                 cfg.model_config, cfg.speculative_config, cfg.parallel_config
             )
-            and cfg.parallel_config.tensor_parallel_size == 4
+            and cfg.parallel_config.tensor_parallel_size in (1, 2, 4)
             and cfg.parallel_config.pipeline_parallel_size == 1
             and cfg.parallel_config.decode_context_parallel_size in (1, 2)
             and cfg.parallel_config.prefill_context_parallel_size == 1
             and getattr(cfg.model_config, "quantization", None)
-            in ("gguf", "modelopt", "modelopt_fp4")
+            in (
+                "compressed-tensors",
+                "fp8",
+                "gguf",
+                "modelopt",
+                "modelopt_fp4",
+                "modelopt_mixed",
+            )
         ):
             layers = cfg.kernel_config.layer_execution
-            if layers.sources.get("hc_prefill_sequence_parallel") != "typed":
-                layers.hc_prefill_sequence_parallel = True
-                layers.sources["hc_prefill_sequence_parallel"] = "default:model.prefill"
-            if layers.sources.get("hc_prefill_peer_norm") != "typed":
-                layers.hc_prefill_peer_norm = True
-                layers.sources["hc_prefill_peer_norm"] = "default:model.prefill"
-            if layers.sources.get("ple_prefill_conv") != "typed":
-                layers.ple_prefill_conv = True
-                layers.sources["ple_prefill_conv"] = "default:model.prefill"
-            sparse = cfg.kernel_config.sm70_sparse
-            if sparse.sources.get("qsa_prefill_tp_rows") != "typed":
-                sparse.qsa_prefill_tp_rows = True
-                sparse.sources["qsa_prefill_tp_rows"] = "default:model.prefill"
+            _enable_prefill_default(layers, "ple_prefill_conv")
+            if cfg.parallel_config.tensor_parallel_size in (2, 4):
+                _enable_prefill_default(layers, "hc_prefill_sequence_parallel")
+                _enable_prefill_default(layers, "hc_prefill_peer_norm")
+                _enable_prefill_default(
+                    cfg.kernel_config.sm70_sparse, "qsa_prefill_tp_rows"
+                )
         if (
             defaults.value("VLLM_FLASH_V100_BFLA_PREFILL")
             and cfg.model_config is not None
@@ -552,12 +601,18 @@ def uses_mtp_weight_policy(model, spec):
             "Qwen3_5MTP",
             "Qwen3_5MoeMTP",
             "Qwen4ExpMTP",
+            "Qwen4MoeMTP",
         ):
             return True
     text = getattr(model, "hf_text_config", None)
     return getattr(spec, "method", None) == "mtp" and getattr(
         text, "model_type", None
-    ) in ("qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp_text")
+    ) in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_exp_text",
+        "qwen4_moe_text",
+    )
 
 
 def prefer_native_mtp_runner(cfg) -> bool:
@@ -570,6 +625,8 @@ def prefer_native_mtp_runner(cfg) -> bool:
         "Qwen3_5ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
     }:
         return False
     from vllm.platforms import current_platform
@@ -589,6 +646,8 @@ def default_hybrid_server_max_num_seqs(
     if getattr(text_config, "model_type", None) in (
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
     ) and 0 < dev_bytes <= 34 * (1 << 30):
         return 8
     return None

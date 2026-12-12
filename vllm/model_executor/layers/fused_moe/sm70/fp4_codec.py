@@ -31,6 +31,9 @@ class Fp4MoECodec:
     swiglu_limit: float | None = None
     bindings: Any = None
     raw_fast_qpn: bool = True
+    # Optional `fn(out [slots, I], gate_up [slots, 2I])` replacing the SiLU
+    # gate (unfused W13 routes only), e.g. Inkling2's softcapped SwiGLU.
+    activation: Any = None
 
     @property
     def operators(self):
@@ -50,8 +53,6 @@ class Fp4MoECodec:
     def _use_raw_op(self, mode: str) -> bool:
         if not self.raw_scale:
             return False
-        if mode in ("active_grouped", "grouped_batch_reduce"):
-            return True
         return self.raw_fast_qpn
 
     def _op(self, stage: str, mode: str, *, qpn_mtp=False):

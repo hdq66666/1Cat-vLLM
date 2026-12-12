@@ -94,9 +94,12 @@ def effective_layer_policy_hash_fields(model, speculative, fields):
 
 
 def sm70_flash_next_batch_qualified(vllm_config: "VllmConfig") -> bool:
-    """Batch quality covers ordinary decode and MTP; other proposers await gates."""
+    """Batch quality covers ordinary decode, MTP, and DFlash2."""
     speculative = vllm_config.speculative_config
-    return speculative is None or getattr(speculative, "method", None) == "mtp"
+    return speculative is None or getattr(speculative, "method", None) in (
+        "mtp",
+        "dflash",
+    )
 
 
 def sm70_fp8_serialized_pipeline_qualified(vllm_config: "VllmConfig") -> bool:
@@ -163,11 +166,13 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
             "Qwen3_5ForConditionalGeneration",
             "Qwen4ExpForCausalLM",
             "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
         }
         and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
     )
     workload = (
-        (method == "dflash" and steps == 7 and selector == 16)
+        (method == "dflash" and steps in (7, 15) and selector == 16)
         or (method == "mtp" and 1 <= steps <= 7)
         or non_spec_model
     )
@@ -829,12 +834,13 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method not in {
             "mtp",
+            "dflash",
             "ngram",
             "ngram_gpu",
         }:
             raise NotImplementedError(
                 "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                "checkpoint, DFlash/DFlash2, and linear n-gram proposers"
             )
 
 
@@ -920,6 +926,9 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+    "Qwen4MoeForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeMTP": Qwen4ExpMTPConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
 }
@@ -959,15 +968,34 @@ def sm70_dflash2_verifier_qualified(
     )
     hf_text_config = getattr(model_config, "hf_text_config", None)
     architectures = set(getattr(model_config, "architectures", ()) or ())
-    return bool(
+    is_qwen3_5_dflash2 = bool(
         architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
-        and getattr(model_config, "dtype", None) == torch.float16
         and getattr(hf_text_config, "hidden_size", None) == 5120
         and getattr(hf_text_config, "num_attention_heads", None) == 24
         and getattr(hf_text_config, "num_key_value_heads", None) == 4
         and getattr(hf_text_config, "head_dim", None) == 256
+    )
+    is_qwen4_dflash2 = bool(
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(hf_text_config, "hidden_size", None) in (2048, 2560)
+        and getattr(hf_text_config, "num_attention_heads", None) in (16, 24)
+        and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+        and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+    )
+    return bool(
+        (is_qwen3_5_dflash2 or is_qwen4_dflash2)
+        and getattr(model_config, "dtype", None) == torch.float16
         and getattr(speculative_config, "method", None) == "dflash"
-        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) == 7
+        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+        in (7, 15)
         and selector_top_k == 16
         and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
         and not getattr(parallel_config, "enable_dbo", False)
@@ -1001,9 +1029,15 @@ def sm70_mtp_verifier_qualified(
         and getattr(hf_text_config, "head_dim", None) == 256
     )
     is_qwen4_exp_mtp = bool(
-        architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
-        and getattr(hf_text_config, "hidden_size", None) == 2560
-        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(hf_text_config, "hidden_size", None) in (2048, 2560)
+        and getattr(hf_text_config, "num_attention_heads", None) in (16, 24)
         and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
         and getattr(hf_text_config, "head_dim", None) == 256
         and getattr(hf_text_config, "linear_key_head_dim", None) == 128

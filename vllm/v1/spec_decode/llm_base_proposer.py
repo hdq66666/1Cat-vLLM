@@ -751,7 +751,10 @@ class SpecDecodeBaseProposer:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
             if logits is not None:
                 token_ids = logits.argmax(dim=-1)
-                if self._static_draft_vocab is not None:
+                if self._static_draft_vocab is not None and not (
+                    isinstance(self._static_draft_vocab, DynamicDraftVocabRuntime)
+                    and self._static_draft_vocab.full_head_active
+                ):
                     token_ids = self._static_draft_vocab.token_id_map[token_ids]
                 return token_ids, None
             return self._greedy_sample(hidden_states, spec_step_idx), None
@@ -1145,6 +1148,14 @@ class SpecDecodeBaseProposer:
         model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
             num_tokens, num_input_tokens, mm_embed_inputs
         )
+        if getattr(self, "_v41_active_steps", None) == 0:
+            # Context KV has already been updated by build_model_inputs_first_pass;
+            # skip draft transformer, LM head, and Markov head completely.
+            return torch.zeros(
+                (batch_size, self.num_speculative_tokens),
+                dtype=torch.int64,
+                device=self.device,
+            )
         model_kwargs = self._add_spec_step_idx(model_kwargs, 0)
         batch_descriptor = self._batch_descriptor_for_spec_step(batch_descriptor, 0)
         if profile_events is not None:

@@ -1188,15 +1188,41 @@ def _compact_sm70_hybrid_sliding_window_pages(
         or not any(isinstance(spec, MambaSpec) for spec in specs.values())
     ):
         return specs
-    target_page = max(
+    has_spec = getattr(vllm_config, "speculative_config", None) is not None
+    full_attn_pages = {
         spec.page_size_bytes
         for spec in specs.values()
-        if not isinstance(spec, SlidingWindowSpec)
+        if type(spec) is FullAttentionSpec
+    }
+    # When a higher-precision FullAttentionSpec speculative draft layer (e.g.
+    # FP16 DFlash without SWA) coexists with quantized target FullAttentionSpec
+    # layers, compact the draft block_size just like SlidingWindowSpec so the
+    # target KV and Mamba pages are not padded 2x to the FP16 draft page size.
+    min_full_attn_page = (
+        min(full_attn_pages) if (has_spec and len(full_attn_pages) > 1) else None
     )
+
+    def _is_compactable_draft_spec(spec: KVCacheSpec) -> bool:
+        if type(spec) is SlidingWindowSpec:
+            return True
+        return (
+            min_full_attn_page is not None
+            and type(spec) is FullAttentionSpec
+            and spec.page_size_bytes > min_full_attn_page
+        )
+
+    non_draft_pages = [
+        spec.page_size_bytes
+        for spec in specs.values()
+        if not _is_compactable_draft_spec(spec)
+    ]
+    if not non_draft_pages:
+        return specs
+    target_page = max(non_draft_pages)
     result = dict(specs)
     for name, spec in specs.items():
         if (
-            type(spec) is not SlidingWindowSpec
+            not _is_compactable_draft_spec(spec)
             or spec.page_size_padded is not None
             or spec.page_size_bytes <= target_page
         ):
@@ -1305,10 +1331,22 @@ def unify_kv_cache_spec_page_size(
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size != 0:
                 # Payload, scale and state regions need not have an integral
-                # size ratio. Their logical token/checkpoint grids still agree
-                # with the scheduler; padding belongs to the physical page.
+                # size ratio. For AttentionSpec, first scale block_size by the
+                # largest power-of-2 factor <= max_page_size // layer_page_size
+                # (keeping block_size a power-of-2 kernel multiple) so per-token
+                # scale metadata does not cause >100% padding waste on hybrids.
                 if isinstance(layer_spec, (AttentionSpec, MambaSpec)):
-                    padded_spec = replace(layer_spec, page_size_padded=max_page_size)
+                    base_spec = layer_spec
+                    if isinstance(layer_spec, AttentionSpec):
+                        ratio = max_page_size // layer_page_size
+                        scale = 1 << (ratio.bit_length() - 1) if ratio >= 1 else 1
+                        if scale > 1:
+                            cand = layer_spec.copy_with_new_block_size(
+                                layer_spec.block_size * scale
+                            )
+                            if cand.page_size_bytes <= max_page_size:
+                                base_spec = cand
+                    padded_spec = replace(base_spec, page_size_padded=max_page_size)
                     if padded_spec.page_size_bytes == max_page_size:
                         new_kv_cache_spec[layer_name] = padded_spec
                         continue
@@ -2001,6 +2039,120 @@ def _cap_host_kv_history_blocks_by_ram(
     return target_history_blocks
 
 
+def _estimate_host_qsa_kv_device_bytes(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+    host_main_kv_names: set[str] | tuple[str, ...] | list[str],
+    num_blocks_hint: int,
+) -> int:
+    """Estimate GPU VRAM allocated by HostQSAKV at bind_kv_cache() and first prefill.
+
+    HostQSAKV binds after KV cache sizing and allocates per-layer GPU hot
+    caches (`hot_values`, `hot_scales`, `tags`, `stamps`, `page_slots`),
+    shared miss-staging `_WORKSPACES`, `device_history_workspace`, and lazy
+    prefill `_STAGES`. Subtracting this reserve from `available_memory` keeps
+    KV block sizing from over-committing into post-KV VRAM.
+    """
+    if not host_main_kv_names:
+        return 0
+    kc = getattr(vllm_config, "kernel_config", None)
+    if kc is None or not getattr(kc, "qsa_host_kv", False):
+        return 0
+    if getattr(kc, "qsa_host_kv_device_reference", False):
+        return 0
+
+    dim = 256
+    page_size = 1024
+    for group in kv_cache_groups:
+        if any(name in host_main_kv_names for name in group.layer_names):
+            spec = group.kv_cache_spec
+            dim = int(getattr(spec, "head_size", dim) or dim)
+            page_size = int(getattr(spec, "block_size", page_size) or page_size)
+            break
+    dcp = max(
+        1,
+        int(
+            getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) or 1
+        ),
+    )
+    local_page_size = max(1, page_size // dcp)
+
+    n_draft = sum(
+        1
+        for name in host_main_kv_names
+        if "draft" in name.lower() or "mtp" in name.lower()
+    )
+    n_target = max(0, len(host_main_kv_names) - n_draft)
+    if (
+        n_draft == 0
+        and getattr(vllm_config, "speculative_config", None) is not None
+        and n_target > 1
+    ):
+        # MTP / draft QSA layer shares host_main_kv_names when not prefixed.
+        n_draft = 1
+        n_target -= 1
+
+    hot_tokens = int(getattr(kc, "qsa_host_kv_hot_tokens", 8192) or 8192)
+    draft_hot_tokens = int(
+        getattr(kc, "qsa_host_kv_draft_hot_tokens", None) or hot_tokens
+    )
+    hot_dtype = str(getattr(kc, "qsa_host_kv_hot_dtype", "auto"))
+    if hot_dtype == "auto":
+        hot_dtype = str(getattr(kc, "qsa_host_kv_dtype", "int8_per_token_head"))
+    hot_fp8 = hot_dtype in ("fp8_e4m3", "int8", "int8_per_token_head")
+
+    target_per_layer = (
+        hot_tokens * 2 * dim * (1 if hot_fp8 else 2)
+        + (hot_tokens * 2 * 4 if hot_fp8 else 0)
+        + 2 * (hot_tokens // 4) * 4  # tags + stamps
+        + max(1, num_blocks_hint) * max(1, local_page_size // 4) * 4  # page_slots
+    )
+    draft_per_layer = (
+        draft_hot_tokens * 2 * dim * 2  # draft hot_values is FP16
+        + 2 * (draft_hot_tokens // 4) * 4
+        + max(1, num_blocks_hint) * max(1, local_page_size // 4) * 4
+    )
+
+    staging_rows = int(getattr(kc, "qsa_host_kv_staging_rows", 32) or 32)
+    shared_workspace_bytes = staging_rows * 2 * 2052 * dim * 2 + (4 << 20)
+    device_history_ws_bytes = 25 << 20  # shared 64-row history workspace
+    stage_tokens = int(getattr(kc, "qsa_host_kv_prefill_stage_tokens", 0) or 0)
+    stage_slots = int(getattr(kc, "qsa_host_kv_prefill_stage_slots", 2) or 2)
+    prefill_stages_bytes = stage_slots * stage_tokens * (2 * dim + 8)
+
+    return int(
+        n_target * target_per_layer
+        + n_draft * draft_per_layer
+        + shared_workspace_bytes
+        + device_history_ws_bytes
+        + prefill_stages_bytes
+    )
+
+
+def _outside_gmu_host_qsa_credit(vllm_config: VllmConfig) -> int:
+    """Portion of outside-GMU VRAM headroom that can absorb HostQSAKV buffers.
+
+    Preserves a hard 1.5 GiB physical safety floor below total VRAM for CUDA
+    graphs, NCCL/IPC, and runtime allocator spikes; only headroom above that
+    floor credits against `host_qsa_device_reserve`.
+    """
+    gmu = float(getattr(vllm_config.cache_config, "gpu_memory_utilization", 0.9))
+    if gmu >= 1.0:
+        return 0
+    total_gpu_memory = 0
+    try:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_cuda():
+            total_gpu_memory = int(current_platform.get_device_total_memory())
+    except Exception:
+        total_gpu_memory = 0
+    if total_gpu_memory <= 0:
+        return 0
+    outside_gmu_bytes = int(total_gpu_memory * (1.0 - gmu))
+    return max(0, outside_gmu_bytes - (1536 << 20))
+
+
 def _get_kv_cache_config_csa_linear(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -2060,7 +2212,26 @@ def _get_kv_cache_config_csa_linear(
             sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners)))
             * state_blocks
         )
-        history_page = layout.device_compressed_page_bytes
+        history_page = (
+            layout.device_compressed_page_bytes + layout.device_auxiliary_page_bytes
+        )
+        # Reserve device VRAM that HostQSAKV allocates at bind_kv_cache() and
+        # on first prefill (_STAGES) so history_blocks never over-commits into
+        # post-KV VRAM and triggers OOM.
+        host_qsa_device_reserve = _estimate_host_qsa_kv_device_bytes(
+            vllm_config,
+            kv_cache_groups,
+            layout.host_main_kv_names,
+            num_blocks_hint=state_blocks
+            + max(history_blocks, _host_kv_history_blocks(vllm_config)),
+        )
+        outside_gmu_credit = _outside_gmu_host_qsa_credit(vllm_config)
+        effective_host_qsa_reserve = max(
+            0, host_qsa_device_reserve - outside_gmu_credit
+        )
+        effective_available_memory = max(
+            0, available_memory - effective_host_qsa_reserve
+        )
         target_history_blocks = _cap_host_kv_history_blocks_by_ram(
             vllm_config,
             layout,
@@ -2069,9 +2240,9 @@ def _get_kv_cache_config_csa_linear(
             _host_kv_history_blocks(vllm_config),
         )
         if target_history_blocks > history_blocks:
-            if history_page > 0 and available_memory > state_bytes:
+            if history_page > 0 and effective_available_memory > state_bytes:
                 max_fit = (
-                    available_memory - state_bytes
+                    effective_available_memory - state_bytes
                 ) // history_page - state_blocks
                 history_blocks = max(
                     history_blocks, min(target_history_blocks, max_fit)
@@ -2082,23 +2253,49 @@ def _get_kv_cache_config_csa_linear(
         required = state_bytes + history_page * num_blocks
         logger.info_once(
             "Host-KV fixed pools: %d state blocks x %d B, %d history blocks, "
-            "history page %d B, %d active states; total %s GiB",
+            "history page %d B, %d active states; total %s GiB "
+            "(host_qsa_device_reserve=%s GiB, effective=%s GiB)",
             state_blocks,
             sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))),
             history_blocks,
             history_page,
             active_states,
             format_gib(required),
+            format_gib(host_qsa_device_reserve),
+            format_gib(effective_host_qsa_reserve),
         )
-        if required > available_memory:
+        if required > effective_available_memory:
             raise ValueError(
                 f"Host-KV fixed pools need {format_gib(required)} GiB device "
-                f"memory; {format_gib(available_memory)} GiB is available"
+                f"memory (+ {format_gib(effective_host_qsa_reserve)} GiB HostQSAKV "
+                f"hot-cache/staging); {format_gib(available_memory)} GiB is available"
             )
         if vllm_config.cache_config.num_gpu_blocks_override is not None:
             raise ValueError("A bounded state pool derives its logical block capacity")
     else:
-        num_blocks = available_memory // layout.bytes_per_block
+        effective_available_memory = available_memory
+        if layout.host_main_kv_names:
+            host_qsa_device_reserve = _estimate_host_qsa_kv_device_bytes(
+                vllm_config,
+                kv_cache_groups,
+                layout.host_main_kv_names,
+                num_blocks_hint=max(1, available_memory // layout.bytes_per_block),
+            )
+            outside_gmu_credit = _outside_gmu_host_qsa_credit(vllm_config)
+            effective_host_qsa_reserve = max(
+                0, host_qsa_device_reserve - outside_gmu_credit
+            )
+            effective_available_memory = max(
+                0, available_memory - effective_host_qsa_reserve
+            )
+            logger.info_once(
+                "Host-KV shared pool reserving %s GiB for HostQSAKV "
+                "hot-cache/staging (raw=%s GiB, effective=%s GiB).",
+                format_gib(effective_host_qsa_reserve),
+                format_gib(host_qsa_device_reserve),
+                format_gib(effective_host_qsa_reserve),
+            )
+        num_blocks = effective_available_memory // layout.bytes_per_block
     if (
         layout.host_main_kv_names
         and not state_blocks
@@ -2157,6 +2354,15 @@ def _get_kv_cache_config_csa_linear(
         )
         for index, compressed_name in enumerate(layout.compressed_names)
     )
+    for aux_group in layout.auxiliary_groups:
+        aux_page = aux_group.kv_cache_spec.page_size_bytes
+        for aux_layer in aux_group.layer_names:
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=aux_page * num_blocks,
+                    shared_by=[aux_layer],
+                )
+            )
     return num_blocks, kv_cache_tensors
 
 
@@ -2468,6 +2674,7 @@ class _CSALinearTensorLayout:
     host_main_kv_names: tuple[str, ...] = ()
     host_compressed_names: tuple[str, ...] = ()
     device_owner_page_sizes: list[int] | None = None
+    auxiliary_groups: tuple[KVCacheGroupSpec, ...] = ()
 
     @property
     def device_compressed_page_bytes(self) -> int:
@@ -2478,11 +2685,19 @@ class _CSALinearTensorLayout:
         )
 
     @property
+    def device_auxiliary_page_bytes(self) -> int:
+        return sum(
+            len(group.layer_names) * group.kv_cache_spec.page_size_bytes
+            for group in self.auxiliary_groups
+        )
+
+    @property
     def bytes_per_block(self) -> int:
         pages = self.device_owner_page_sizes
         return (
             sum(pages if pages is not None else self.main_kv_page_sizes)
             + self.device_compressed_page_bytes
+            + self.device_auxiliary_page_bytes
         )
 
     def owner_page_size(self, owner: int) -> int:
@@ -2536,6 +2751,7 @@ class _CSALinearRoles(NamedTuple):
     compressed: dict[str, MLAAttentionSpec]
     compressor_state: dict[str, CircularBufferSpec]
     mamba: dict[str, MambaSpec]
+    auxiliary: dict[str, KVCacheSpec]
 
 
 def _classify_csa_linear_specs(
@@ -2544,7 +2760,9 @@ def _classify_csa_linear_specs(
     if not any(type(spec) is CircularBufferSpec for spec in kv_cache_spec.values()):
         return None
 
-    roles = _CSALinearRoles(main_kv={}, compressed={}, compressor_state={}, mamba={})
+    roles = _CSALinearRoles(
+        main_kv={}, compressed={}, compressor_state={}, mamba={}, auxiliary={}
+    )
     unsupported: list[str] = []
     for name, spec in kv_cache_spec.items():
         if type(spec) is FullAttentionSpec:
@@ -2555,6 +2773,8 @@ def _classify_csa_linear_specs(
             roles.compressor_state[name] = spec
         elif type(spec) is MambaSpec:
             roles.mamba[name] = spec
+        elif type(spec) is SlidingWindowSpec:
+            roles.auxiliary[name] = spec
         else:
             unsupported.append(name)
     if unsupported:
@@ -2784,6 +3004,8 @@ def _get_kv_cache_groups_csa_linear(
                 assert uniform is not None
                 padded = uniform
             groups.append(KVCacheGroupSpec(group_names, padded))
+    if roles.auxiliary:
+        groups.extend(_get_kv_cache_groups_uniform_spec(roles.auxiliary))
     return groups
 
 
@@ -2793,12 +3015,16 @@ def _get_csa_linear_tensor_layout(
     compressed_sparse: Mapping[str, KVCacheSpec] | None = None
     compressor_state: Mapping[str, KVCacheSpec] | None = None
     mamba_groups: list[KVCacheGroupSpec] = []
+    auxiliary_groups: list[KVCacheGroupSpec] = []
     for group in kv_cache_groups:
         if not group.layer_names:
             continue
         spec = group.kv_cache_spec
         if isinstance(spec, MambaSpec):
             mamba_groups.append(group)
+            continue
+        if isinstance(spec, SlidingWindowSpec):
+            auxiliary_groups.append(group)
             continue
         if not isinstance(spec, UniformTypeKVCacheSpecs):
             return None
@@ -2863,6 +3089,7 @@ def _get_csa_linear_tensor_layout(
             if cast(MLAAttentionSpec, compressed_sparse[name]).host_backed
         ),
         device_owner_page_sizes=device_pages,
+        auxiliary_groups=tuple(auxiliary_groups),
         main_kv_owners=[[i] for i in range(len(main_kv_names))]
         if host_owners
         else _pack_csa_linear_main_kv(

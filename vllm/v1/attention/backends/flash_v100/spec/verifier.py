@@ -18,12 +18,14 @@ from vllm.v1.attention.backends.triton_attn import (
 )
 from vllm.v1.attention.kv_codecs import (
     FP8_E5M2,
+    INT8_PER_TOKEN_HEAD,
     KVCodec,
     resolve_kv_codec,
 )
 from vllm.v1.attention.ops.sm70_e4m3_decode import wrap_e4m3_decode_attention
 from vllm.v1.attention.ops.sm70_grouped import (
     grouped_e4m3_fp32_allowed,
+    grouped_e4m3_fp32_groups_allowed,
     grouped_fp16_fp32_reason,
     try_eager_grouped_fp32,
 )
@@ -525,6 +527,70 @@ class VerificationExecutor:
                 _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
             )
             return
+        if grouped_op is not None and partition_size_hint is None:
+            parent_bt = getattr(attn_metadata, "block_table", None)
+            num_reqs = (
+                int(parent_bt.shape[0])
+                if parent_bt is not None and parent_bt.ndim == 2
+                else 0
+            )
+            rows = int(query.shape[0]) if query.ndim == 3 else 0
+            if (
+                parent_bt is not None
+                and 1 <= num_reqs <= 8
+                and rows == num_reqs * 16
+                and (
+                    num_reqs == 1
+                    or (
+                        (starts := getattr(attn_metadata, "query_start_loc_cpu", None))
+                        is not None
+                        and starts.device.type == "cpu"
+                        and starts.numel() >= num_reqs + 1
+                        and int(starts[0]) == 0
+                        and int(starts[num_reqs]) == rows
+                        and bool(
+                            (starts[1 : num_reqs + 1] - starts[:num_reqs] == 16).all()
+                        )
+                    )
+                )
+            ):
+                group_table = parent_bt.repeat_interleave(2, dim=0).contiguous()
+                if grouped_e4m3_fp32_groups_allowed(
+                    self.grouped_admission,
+                    query,
+                    key_cache,
+                    value_cache,
+                    group_table,
+                    seq_lens,
+                    causal=bool(getattr(attn_metadata, "causal", True)),
+                    out=out,
+                ):
+                    grouped_op(
+                        query,
+                        key_cache,
+                        value_cache,
+                        group_table,
+                        seq_lens,
+                        out=out,
+                        softmax_scale=self.config.scale,
+                        k_scale=float(layer._k_scale_float),
+                        v_scale=float(layer._v_scale_float),
+                    )
+                    logger.info_once(
+                        "FLASH_ATTN_V100 E4M3/INT8 grouped FP32 q16 split route "
+                        "selected (rows=%d, groups=%d, page=%d).",
+                        rows,
+                        num_reqs * 2,
+                        key_cache.shape[1],
+                        scope="process",
+                    )
+                    _routing.log_fp8_kv_cache_route(
+                        "decode", self.config.kv_cache_dtype, "grouped_fp32"
+                    )
+                    _routing.record_route(
+                        _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
+                    )
+                    return
         if (
             grouped_op is not None
             and not _routing.is_cuda_graph_capturing(query)
@@ -617,6 +683,31 @@ class VerificationExecutor:
             )
             _routing.record_route(
                 _routing.ROUTE_SPECS["prefill_smallq_decode_xqa"].name
+            )
+            return
+
+        if resolve_kv_codec(
+            self.config.kv_cache_dtype
+        ) is INT8_PER_TOKEN_HEAD and not getattr(
+            self.ops.decode, "_handles_int8_pth", False
+        ):
+            from vllm.v1.attention.ops.sm70_e4m3_decode import (
+                triton_int8_pth_decode_fallback,
+            )
+
+            triton_int8_pth_decode_fallback(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                softmax_scale=self.config.scale,
+                out=out,
+                window_size=window_size,
+                max_seq_len_hint=max_seq_len_hint,
+            )
+            _routing.record_route(
+                _routing.ROUTE_SPECS["prefill_smallq_decode_scalar"].name
             )
             return
 
@@ -892,15 +983,32 @@ class VerificationExecutor:
                         slot_offsets = torch.remainder(slot_slice, key_cache.shape[1])
                         cache_k_by_slot = key_cache[slot_blocks, slot_offsets]
                         cache_v_by_slot = value_cache[slot_blocks, slot_offsets]
-                        cache_k_by_slot, cache_v_by_slot = (
-                            _kv_layout.dequantize_fp8_contiguous_kv(
-                                cache_k_by_slot,
-                                cache_v_by_slot,
-                                self.config.kv_cache_dtype,
-                                float(layer._k_scale_float),
-                                float(layer._v_scale_float),
+                        if self.config.kv_cache_dtype == "int8_per_token_head":
+                            from vllm.v1.attention.kv_codecs import (
+                                per_token_head_scales_for_kv_views,
                             )
-                        )
+
+                            k_scales, v_scales = per_token_head_scales_for_kv_views(
+                                key_cache, value_cache
+                            )
+                            cache_k_by_slot = (
+                                cache_k_by_slot.float()
+                                * k_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(key.dtype)
+                            cache_v_by_slot = (
+                                cache_v_by_slot.float()
+                                * v_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(value.dtype)
+                        else:
+                            cache_k_by_slot, cache_v_by_slot = (
+                                _kv_layout.dequantize_fp8_contiguous_kv(
+                                    cache_k_by_slot,
+                                    cache_v_by_slot,
+                                    self.config.kv_cache_dtype,
+                                    float(layer._k_scale_float),
+                                    float(layer._v_scale_float),
+                                )
+                            )
                         key_diff = (cache_k_by_slot - key[start:end]).abs()
                         value_diff = (cache_v_by_slot - value[start:end]).abs()
                         self.ops.tree_trace_event(

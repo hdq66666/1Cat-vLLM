@@ -909,14 +909,14 @@ class KernelConfig:
     write into one SM70 launch for decode batches."""
 
     sm70_draft_hot_vocab: int = 0
-    """Greedy MTP drafts choose among this many lowest token ids (BPE merge
-    order) spread evenly across TP ranks; 0 keeps the full vocabulary. Only
-    the draft proposal changes; verification still uses the full head."""
+    """Maximum number of vocabulary rows used by the greedy MTP draft head.
+    Zero keeps the full draft vocabulary. Verification uses the full target
+    head for every setting."""
 
     sm70_draft_hot_vocab_ids: str = ""
-    """Optional file of token ids ranked most frequent first (.npy or one id
-    per line). With ``sm70_draft_hot_vocab`` > 0, the draft keeps the first
-    that many ranked ids, each rank reading its own vocabulary shard."""
+    """Optional draft token ranking (.pt, .npy or one integer ID per line).
+    The default Flash-Next TP2/TP4 ranking reserves control tokens first.
+    The Qwen4 profile selects its own BPE and special-token ranking."""
 
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen3.5/3.8 native MTP drafter's decoder projections to
@@ -1101,7 +1101,10 @@ class KernelConfig:
     """Bound the recurrent-state ID range with authoritative host KV.
 
     Zero retains the shared capacity. A nonzero pool retains active states and
-    bounded prefix checkpoints while history IDs use a separate range.
+    bounded prefix checkpoints while history IDs use a separate range. Blocks
+    above the active minimum hold prefix checkpoints (4 blocks per checkpoint
+    on Flash-Next); size with extra headroom (e.g. +8 blocks) when prefix
+    caching is enabled.
     """
     qsa_host_kv_history_blocks: int = Field(default=0, ge=0)
     """Target history-block capacity when qsa_host_kv_state_blocks is nonzero.
@@ -1208,10 +1211,16 @@ class KernelConfig:
         text = getattr(model, "hf_text_config", None)
         architectures = set(getattr(model, "architectures", ()) or ())
         if not (
-            architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+            architectures
+            & {
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4MoeForCausalLM",
+            }
             and getattr(model, "dtype", None) == torch.float16
             and not getattr(model, "enforce_eager", False)
-            and getattr(text, "hidden_size", None) == 2560
+            and getattr(text, "hidden_size", None) in (2048, 2560)
             and getattr(text, "hc_count", None) == 4
         ):
             return False
@@ -1231,8 +1240,16 @@ class KernelConfig:
         if self.sm70_qsa_prep is None:
             self.sm70_qsa_prep = qwen4_sm70
         if self.sm70_hcx is None:
+            model = getattr(cfg, "model_config", None)
+            text = getattr(model, "hf_text_config", None)
             self.sm70_hcx = bool(
                 qwen4_sm70
+                and (
+                    getattr(text, "hc_count", None),
+                    getattr(text, "hidden_size", None),
+                    getattr(text, "hc_lowrank", None),
+                )
+                in ((4, 2560, 320), (4, 2048, 256))
                 and not self.sm70_hcx_diagnostics
                 and getattr(cfg, "lora_config", None) is None
             )
@@ -1253,26 +1270,37 @@ class KernelConfig:
                     getattr(text, "hidden_size", None),
                     getattr(text, "hc_lowrank", None),
                 )
-                == (4, 2560, 320)
+                in ((4, 2560, 320), (4, 2048, 256))
             ):
                 self.hc_weight_storage = "sharded"
                 self.hc_weight_storage_auto = True
             else:
                 self.hc_weight_storage = "replicated"
+        spec = getattr(cfg, "speculative_config", None)
+        spec_method = getattr(spec, "method", None)
+        dflash2_sm70 = False
+        if spec_method in ("dflash", "dflash2"):
+            from vllm.platforms import current_platform
+
+            try:
+                cap = current_platform.get_device_capability()
+            except Exception:
+                cap = None
+            dflash2_sm70 = cap is not None and (cap.major, cap.minor) == (7, 0)
         if self.sm70_top1x is None:
             self.sm70_top1x = qwen4_sm70
         if self.sm70_greedy_verify is None:
-            self.sm70_greedy_verify = prefer
+            self.sm70_greedy_verify = bool(prefer or dflash2_sm70)
         if self.sm70_sparse_target_sampling is None:
             self.sm70_sparse_target_sampling = prefer
         if self.sm70_sparse_target_reference_check is None:
-            self.sm70_sparse_target_reference_check = not qwen4_sm70
+            self.sm70_sparse_target_reference_check = True
         if self.sm70_draft_single_graph is None:
             self.sm70_draft_single_graph = prefer
         if self.sm70_mtp_refined_head is None:
             self.sm70_mtp_refined_head = prefer
         if self.sm70_mtp_bounded_target_head is None:
-            self.sm70_mtp_bounded_target_head = prefer
+            self.sm70_mtp_bounded_target_head = bool(prefer or dflash2_sm70)
         if self.sm70_mtp_q8_0_experts is None:
             spec = getattr(cfg, "speculative_config", None)
             draft = getattr(spec, "draft_model_config", None)
@@ -1296,22 +1324,32 @@ class KernelConfig:
                 and (moe_inter // tp_size) % 32 == 0
             )
         if self.sm70_gdn_spec_replay is None:
-            from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+            from vllm.model_executor.models.config import (
+                sm70_dflash2_verifier_qualified,
+                sm70_mtp_verifier_qualified,
+            )
 
             cache = getattr(cfg, "cache_config", None)
             spec = getattr(cfg, "speculative_config", None)
             self.sm70_gdn_spec_replay = bool(
-                prefer
+                (prefer or dflash2_sm70)
                 and cache is not None
-                and getattr(cache, "mamba_cache_mode", None) == "align"
+                and getattr(cache, "mamba_cache_mode", None) in ("align", "none")
                 and getattr(cache, "mamba_ssm_cache_dtype", "auto")
                 in ("auto", "float32")
                 and spec is not None
                 and 0 < spec.num_speculative_state_tokens() < 8
-                and sm70_mtp_verifier_qualified(
-                    cfg.model_config,
-                    spec,
-                    cfg.parallel_config,
+                and (
+                    sm70_mtp_verifier_qualified(
+                        cfg.model_config,
+                        spec,
+                        cfg.parallel_config,
+                    )
+                    or sm70_dflash2_verifier_qualified(
+                        cfg.model_config,
+                        spec,
+                        cfg.parallel_config,
+                    )
                 )
             )
 
@@ -1346,11 +1384,19 @@ class KernelConfig:
     def mtp_native_gdn_verify(
         model_config, speculative_config=None, parallel_config=None
     ) -> bool:
-        from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+        from vllm.model_executor.models.config import (
+            sm70_dflash2_verifier_qualified,
+            sm70_mtp_verifier_qualified,
+        )
         from vllm.platforms import current_platform
 
-        if not sm70_mtp_verifier_qualified(
-            model_config, speculative_config, parallel_config
+        if not (
+            sm70_mtp_verifier_qualified(
+                model_config, speculative_config, parallel_config
+            )
+            or sm70_dflash2_verifier_qualified(
+                model_config, speculative_config, parallel_config
+            )
         ):
             return False
         return bool(current_platform.is_device_capability(70))

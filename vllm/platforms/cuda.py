@@ -347,6 +347,33 @@ class CudaPlatformBase(Platform):
         return limit
 
     @classmethod
+    def reclaim_driver_headroom_if_low(
+        cls,
+        device: torch.types.Device | None = None,
+        min_free_bytes: int = 384 * 1024 * 1024,
+        min_reclaimable_bytes: int = 512 * 1024 * 1024,
+    ) -> bool:
+        """Release idle Torch caching-allocator segments when driver-free VRAM
+        drops too low after large prefill chunks.
+
+        Unlike ``set_per_process_memory_fraction``, this adds no per-chunk
+        allocator cap thrashing while driver-free VRAM stays healthy, yet still
+        prevents fragmented post-long-prefill segments from starving subsequent
+        Triton/CUDA driver kernel launches (``CUDA_ERROR_OUT_OF_MEMORY``).
+        """
+        free, _total = torch.cuda.mem_get_info(device)
+        if free >= min_free_bytes:
+            return False
+        reclaimable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        if reclaimable < min_reclaimable_bytes:
+            return False
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        return True
+
+    @classmethod
     def get_valid_backends(
         cls,
         device_capability: DeviceCapability,
@@ -502,6 +529,10 @@ class CudaPlatformBase(Platform):
                 AttentionBackendEnum.FLASHINFER,
             ]
         else:
+            # Keep TORCH_SDPA ahead of TRITON_ATTN on < SM80 (Volta):
+            # TRITON_ATTN ViT kernels can hang on SM70 non-power-of-2 head dims;
+            # O(S^2) SDPA memory spikes are bounded in vit_attn_wrappers.apply_sdpa
+            # via contiguous Q/K/V (enabling mem_efficient_sdp) and Q-chunking.
             return [
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TORCH_SDPA,

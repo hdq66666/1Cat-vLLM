@@ -492,3 +492,82 @@ def test_inactive_speculation_and_gated_norm_do_not_salt_other_engines(monkeypat
     assert envs.compile_factors(cfg.kernel_config, vllm_config=cfg) == before
     for reader in readers.values():
         reader.assert_not_called()
+
+
+@pytest.mark.parametrize("quant", ["fp8", "compressed-tensors"])
+def test_sm70_qwen4_fp8_prefill_defaults_enabled(monkeypatch, quant):
+    cfg = engine(tp=4, spec="dflash")
+    cfg.model_config.quantization = quant
+    apply(cfg, monkeypatch)
+    layers = cfg.kernel_config.layer_execution
+    assert layers.ple_prefill_conv is True
+    assert layers.hc_prefill_sequence_parallel is True
+    assert layers.hc_prefill_peer_norm is True
+    assert cfg.kernel_config.sm70_sparse.qsa_prefill_tp_rows is True
+
+
+def test_sm70_qwen4_prefill_defaults_keep_explicit_false(monkeypatch):
+    cfg = engine(tp=4)
+    cfg.model_config.quantization = "fp8"
+    cfg.kernel_config = KernelConfig(
+        layer_execution={
+            "ple_prefill_conv": False,
+            "hc_prefill_sequence_parallel": False,
+            "hc_prefill_peer_norm": False,
+        },
+        sm70_sparse={"qsa_prefill_tp_rows": False},
+    )
+    for _ in range(2):
+        apply(cfg, monkeypatch)
+        layers = cfg.kernel_config.layer_execution
+        for owner, field in (
+            (layers, "ple_prefill_conv"),
+            (layers, "hc_prefill_sequence_parallel"),
+            (layers, "hc_prefill_peer_norm"),
+            (cfg.kernel_config.sm70_sparse, "qsa_prefill_tp_rows"),
+        ):
+            assert getattr(owner, field) is False
+            assert owner.sources[field] == "typed"
+
+
+def test_sm70_qwen4_full_pinned_ple_disables_offload_worker(monkeypatch, tmp_path):
+    import json
+
+    import vllm.models.qwen4_exp.common.ple as ple
+
+    gib = 1 << 30
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.language_model.layers.1.ple.ple_embedding."
+                    "ngram_embedding.weight": "ple.safetensors",
+                }
+            }
+        )
+    )
+    with open(tmp_path / "ple.safetensors", "wb") as f:
+        f.truncate(19 * gib)
+
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 64 * gib)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda: 56 * gib)
+    monkeypatch.setattr(ple, "memlock_limit_bytes", lambda: None)
+    cfg = engine(tp=4, spec="dflash")
+    cfg.model_config.model = str(tmp_path)
+    cfg.model_config.quantization = "fp8"
+    apply(cfg, monkeypatch)
+    assert not cfg.offload_config.ple.cpu
+    assert not cfg.offload_config.ple.disk
+    assert not cfg.offload_config.ple.hybrid
+    assert cfg.offload_config.ple.host_gib == 4.75
+
+    # Explicit --ple-offload disk overrides ample host RAM cleanly.
+    cfg_disk = engine(tp=4, spec="dflash")
+    cfg_disk.model_config.model = str(tmp_path)
+    cfg_disk.model_config.quantization = "fp8"
+    cfg_disk.offload_config.ple_offload = "disk"
+    apply(cfg_disk, monkeypatch)
+    assert cfg_disk.offload_config.ple.cpu is True
+    assert cfg_disk.offload_config.ple.disk is True
+    assert cfg_disk.offload_config.ple.hybrid is False
+    assert cfg_disk.offload_config.ple.host_gib is None

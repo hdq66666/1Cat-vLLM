@@ -30,12 +30,14 @@ _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
 _SM70_MTP_CUDAGRAPH_REQUEST_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
 
 
-_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 9, 18)
+_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8)
 
 
 # Mixed steps that join a short prompt to the resident verifier rows. Without
 # a piecewise graph each such step pays the eager launch cost of every layer.
-_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 96, 128, 160, 192, 256)
+# Power-of-two buckets avoid pinning 3 extra redundant piecewise graph pools
+# (96, 160, 192) while keeping short-prompt prefill covered up to 256 tokens.
+_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 128, 256)
 
 
 def _participating_cuda_device_ids(cfg: VllmConfig) -> tuple[int, ...]:
@@ -112,26 +114,34 @@ def checkpoint_kv_quant_allowed(cfg: VllmConfig) -> bool:
 
 
 def _apply_sm70_qwen38_disk_ple_defaults(
-    parallel_config: ParallelConfig, *, defaults, model: str | None = None
-) -> float | None:
-    """Keep PLE disk-backed and complete its late-bound parallel config.
+    parallel_config: ParallelConfig,
+    *,
+    defaults,
+    model: str | None = None,
+    offload_mode: str = "auto",
+) -> tuple[str, float | None]:
+    """Select full pinned-host or disk-mmap PLE placement for SM70.
 
-    When the host can pin the table of ``model``, decode reads local
-    device/host shards (hybrid placement) while prefill keeps the CPU/disk
-    path. Returns the per-rank pinned-host budget, or None for disk only.
+    Respects ``--ple-offload`` (``auto``, ``disk``, ``ram``). When the full PLE
+    table safely fits in pinned host RAM (0 GiB GPU VRAM, 0 disk rows), both
+    decode and prefill gather from pinned-host shards without spawning a
+    disk-backed PleOffloadWorker. Otherwise falls back to disk-mmap offload
+    (~1.5 GiB row cache, 0 GiB GPU VRAM) and initializes the offload IPC path.
     """
-    from vllm.models.qwen4_exp.common.ple import apply_hybrid_ple_defaults
+    from vllm.models.qwen4_exp.common.ple import apply_sm70_ple_defaults
 
-    host_gib = apply_hybrid_ple_defaults(
-        defaults, model, parallel_config.tensor_parallel_size
+    mode, host_gib = apply_sm70_ple_defaults(
+        defaults,
+        model,
+        parallel_config.tensor_parallel_size,
+        offload_mode=offload_mode,
     )
-    defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
-    defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
-    # ParallelConfig is validated before these model-aware defaults are
-    # applied, so initialize the endpoint that its validator would have
-    # created for an explicit PLE configuration.
-    parallel_config.ensure_ple_offload_ipc_path()
-    return host_gib
+    if mode != "pinned":
+        # ParallelConfig is validated before these model-aware defaults are
+        # applied, so initialize the endpoint that its validator would have
+        # created for an explicit PLE configuration.
+        parallel_config.ensure_ple_offload_ipc_path()
+    return mode, host_gib
 
 
 def _ple_disk_cascade_cuda_supported() -> bool:
@@ -160,6 +170,7 @@ def _qwen4exp_ple_cascade_requested(cfg: VllmConfig, *, defaults) -> bool:
         defaults.value("VLLM_SM70_QWEN38_HYBRID_PLE")
         or defaults.value("VLLM_PLE_DISK_OFFLOAD")
         or defaults.value("VLLM_PLE_CPU_OFFLOAD")
+        or defaults.get("VLLM_PLE_CPU_OFFLOAD") == "0"
     ):
         reason = "existing explicit PLE placement takes precedence"
     elif cfg.load_config.load_format not in ("auto", "safetensors", "gguf"):
@@ -189,11 +200,15 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
     parallel_config.ensure_ple_offload_ipc_path()
 
 
-def _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
+def _sm70_nomtp_cudagraph_capture_sizes(
+    max_num_seqs: int,
+    *,
+    max_reqs_cap: int = 32,
+) -> list[int]:
     # B32 is the largest concurrency with end-to-end SM70 graph validation.
     # Keep larger scheduler capacities usable through the regular piecewise
     # path without forcing an unvalidated, memory-heavy full-graph capture.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     capture_sizes = {
         size for size in _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES if size <= max_graph_reqs
     }
@@ -213,9 +228,11 @@ def _sm70_max_cudagraph_capture_size(
 def _sm70_mtp_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    *,
+    max_reqs_cap: int = 16,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
@@ -226,21 +243,23 @@ def _sm70_mtp_cudagraph_capture_sizes(
 def _sm70_speculative_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    *,
+    include_mixed: bool = True,
+    max_reqs_cap: int = 32,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
     # DFlash verification has the same B32 attention/layout coverage as
     # ordinary decode. A 16-request cap leaves C32 outside CUDA Graph replay.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
     request_sizes.add(max_graph_reqs)
     verifier_sizes = [decode_query_len * size for size in request_sizes]
-    return sorted(
-        set(_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES)
-        | set(verifier_sizes)
-        | set(_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES)
-    )
+    sizes = set(_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES) | set(verifier_sizes)
+    if include_mixed:
+        sizes |= set(_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES)
+    return sorted(sizes)
 
 
 def apply_runtime_policy_defaults(self):
@@ -381,7 +400,7 @@ def apply_runtime_policy_defaults(self):
                 )
             if (
                 mm_cfg.mm_encoder_batch_size == 0
-                and mm_cfg.get_limit_per_prompt("image") > 1
+                and mm_cfg.get_limit_per_prompt("image") >= 1
             ):
                 mm_cfg.mm_encoder_batch_size = 1
         self.apply_model_runtime_defaults(defaults, "prefill", is_sm70=True)
@@ -471,21 +490,63 @@ def apply_runtime_policy_defaults(self):
             )
             and resident_ple_lane_rejection(self, "disk_ple") is None
         ):
-            # Host KV already holds history in pinned memory, and the device
-            # shards of a hybrid PLE table leave its state pool too little VRAM.
+            # Host KV already holds history in pinned memory, so auto mode
+            # keeps PLE on disk unless the user explicitly requested --ple-offload ram.
             host_kv = self.kernel_config.qsa_host_kv
-            host_gib = _apply_sm70_qwen38_disk_ple_defaults(
+            ple_offload_mode = getattr(self.offload_config, "ple_offload", "auto")
+            ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
                 self.parallel_config,
                 defaults=defaults,
-                model=None if host_kv else self.model_config.model,
+                model=(
+                    None
+                    if (host_kv and ple_offload_mode == "auto")
+                    else self.model_config.model
+                ),
+                offload_mode=ple_offload_mode,
+            )
+            if ple_mode == "pinned":
+                logger.info_once(
+                    "Enabled full pinned-host PLE (ple_offload=%s): both decode "
+                    "and prefill gather %s GiB pinned-host shards per rank "
+                    "(0.0 GiB GPU VRAM, no disk offload worker).",
+                    ple_offload_mode,
+                    host_gib if host_gib is not None else "auto",
+                )
+            else:
+                logger.info_once(
+                    "Enabled disk-mmap PLE (ple_offload=%s): bounded row cache "
+                    "(~1.5 GiB host RAM, 0.0 GiB GPU VRAM, no pinned table).",
+                    ple_offload_mode,
+                )
+        elif (
+            getattr(self.offload_config, "ple_offload", "auto") in ("disk", "ram")
+            and getattr(
+                getattr(self.model_config, "hf_text_config", None),
+                "ple_layer_ids",
+                None,
+            )
+            and self.parallel_config.pipeline_parallel_size == 1
+            and not any(
+                name in defaults
+                for name in (
+                    "VLLM_SM70_QWEN38_HYBRID_PLE",
+                    "VLLM_PLE_CPU_OFFLOAD",
+                    "VLLM_PLE_DISK_OFFLOAD",
+                )
+            )
+        ):
+            ple_offload_mode = self.offload_config.ple_offload
+            ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
+                self.parallel_config,
+                defaults=defaults,
+                model=self.model_config.model,
+                offload_mode=ple_offload_mode,
             )
             logger.info_once(
-                "Auto-enabling %s PLE for the SM70 Qwen3.8 dual-compile lane: %s.",
-                "disk-mmap" if host_gib is None else "hybrid",
-                "bounded result staging, no resident table"
-                if host_gib is None
-                else f"decode gathers {host_gib} GiB pinned-host/device shards "
-                "per rank, prefill reads the disk-backed table",
+                "Applied explicit --ple-offload %s placement (mode=%s, host_gib=%s).",
+                ple_offload_mode,
+                ple_mode,
+                host_gib,
             )
     qualification = self.apply_model_runtime_defaults(
         defaults, "verifier", is_sm70=is_sm70
@@ -519,19 +580,39 @@ def apply_runtime_policy_defaults(self):
             )
         elif (
             current_platform.is_cuda()
-            and _any_participating_device_is_capability(self, (7, 0))
+            and _any_participating_device_is_pre_ampere(self)
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
+            min_dev_bytes = _min_participating_device_bytes(self)
+            util = float(
+                getattr(self.cache_config, "gpu_memory_utilization", 0.9) or 0.9
+            )
+            tight_vram = bool(
+                min_dev_bytes is not None and int(min_dev_bytes * util) <= (18 << 30)
+            )
             # None means unspecified; explicit modes take precedence.
             if self.compilation_config.mode is None:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
+            phase_pure_mtp = bool(
+                getattr(self.scheduler_config, "split_mtp_phase_pure", False)
+                and self.speculative_config is not None
+                and self.speculative_config.method == "mtp"
+            )
             if self.compilation_config.cudagraph_mode is None:
+                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
+                # phase-pure MTP (decode and prefill are separated so piecewise
+                # mixed graphs are unused), keep FULL decode graphs while
+                # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
+                # memory without hurting decode throughput.
                 self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_AND_PIECEWISE
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if (tight_vram or phase_pure_mtp)
+                    else CUDAGraphMode.FULL_AND_PIECEWISE
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
                 cudagraph_capture_sizes = _sm70_nomtp_cudagraph_capture_sizes(
-                    self.scheduler_config.max_num_seqs
+                    self.scheduler_config.max_num_seqs,
+                    max_reqs_cap=8 if tight_vram else 32,
                 )
                 if (
                     self.speculative_config is not None
@@ -559,6 +640,7 @@ def apply_runtime_policy_defaults(self):
                         cudagraph_capture_sizes = _sm70_mtp_cudagraph_capture_sizes(
                             self.scheduler_config.max_num_seqs,
                             decode_query_len,
+                            max_reqs_cap=8 if tight_vram else 16,
                         )
                         logger.info_once(
                             "Using split SM70 MTP verifier cudagraph token "
@@ -570,6 +652,8 @@ def apply_runtime_policy_defaults(self):
                             _sm70_speculative_cudagraph_capture_sizes(
                                 self.scheduler_config.max_num_seqs,
                                 decode_query_len,
+                                include_mixed=not (tight_vram or phase_pure_mtp),
+                                max_reqs_cap=8 if tight_vram else 32,
                             )
                         )
                         logger.info_once(
@@ -670,9 +754,9 @@ def apply_runtime_policy_defaults(self):
                 )
             inductor = self.compilation_config.inductor_compile_config
             inductor["combo_kernels"] = True
-            # An explicit benchmark_combo_kernel=False is kept: its trial
-            # tensors can exceed the free memory left on 16 GiB devices.
-            inductor.setdefault("benchmark_combo_kernel", True)
+            # Disable trial-tensor combo benchmarking on tight <= 18 GiB (16 GB
+            # V100) devices where trial tensors can trigger capture-time OOM.
+            inductor.setdefault("benchmark_combo_kernel", not tight_vram)
             logger.info_once(
                 "Using combo_kernels=True and benchmark_combo_kernel=%s "
                 "for SM70 Flash-V100 0.0.3 compile graph quality parity.",
@@ -700,7 +784,7 @@ def apply_runtime_policy_defaults(self):
             )
         elif (
             current_platform.is_cuda()
-            and _any_participating_device_is_capability(self, (7, 0))
+            and _any_participating_device_is_pre_ampere(self)
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
             capture_size = max(

@@ -9,6 +9,11 @@ import torch
 
 from vllm import _sm70_ops as sm70_ops
 from vllm._sm70.policy import NativeBindings, call_native
+from vllm._sm70_27b_prefill_ops import (
+    drain_prefill_prefetcher,
+    fast_fp8_prefill_out,
+    has_sm70_27b_prefill_ops,
+)
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import Sm70Fp8Config
 from vllm.logger import init_logger
@@ -138,6 +143,7 @@ def clear_sm70_fp8_workspaces() -> None:
     sm70_layer_workspaces.workspace_pool(
         "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
     ).clear()
+    _sm70_fp8_prefill_dense_workspaces.clear()
     sm70_layer_workspaces.workspace_pool(
         "_sm70_fp8_qpn8_pp2_tp4_workspaces", _sm70_fp8_qpn8_pp2_tp4_workspaces
     ).clear()
@@ -354,17 +360,20 @@ def _missing_sm70_fp8_qpn8_ops() -> list[str]:
     ]
 
 
-def _engine_fp8_prefill_ceiling_elements() -> int:
+def _engine_fp8_prefill_ceiling_elements(device_index: int | None = None) -> int:
     from vllm.config import get_current_vllm_config_or_none
     from vllm.distributed.parallel_state import (
         get_tensor_model_parallel_world_size,
         model_parallel_is_initialized,
     )
+    from vllm.runtime_resources import get_device_prefill_ceiling_elements
 
     cfg = get_current_vllm_config_or_none()
     model_cfg = getattr(cfg, "model_config", None)
     text_cfg = getattr(model_cfg, "hf_text_config", None)
     if text_cfg is None:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
         return 0
     hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
     inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
@@ -372,6 +381,8 @@ def _engine_fp8_prefill_ceiling_elements() -> int:
         get_tensor_model_parallel_world_size() if model_parallel_is_initialized() else 1
     )
     if hidden <= 0 or inter <= 0 or tp <= 0:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
         return 0
     return hidden * ((2 * inter + tp - 1) // tp)
 
@@ -387,7 +398,7 @@ def _get_sm70_fp8_prefill_exact_dense_workspace(
         device_index = torch.accelerator.current_device_index()
     bounded_ceiling = max(
         _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS,
-        _engine_fp8_prefill_ceiling_elements(),
+        _engine_fp8_prefill_ceiling_elements(device_index),
     )
     weight_elems = (
         min(weight.numel(), bounded_ceiling)
@@ -399,17 +410,41 @@ def _get_sm70_fp8_prefill_exact_dense_workspace(
         weight_elems,
         min_elements,
     )
+    pool = sm70_layer_workspaces.workspace_pool(
+        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
+    )
+    pools = (
+        (pool,)
+        if pool is _sm70_fp8_prefill_dense_workspaces
+        else (pool, _sm70_fp8_prefill_dense_workspaces)
+    )
+    # Reuse any existing FP16 workspace on this device that already satisfies
+    # `numel >= elements` so smaller projections (e.g. down_proj / in_proj_qkvz
+    # 85 MiB) never allocate a redundant second buffer alongside gate_up_proj
+    # (170 MiB on TP2).
+    best: torch.Tensor | None = None
+    for p in pools:
+        for key, candidate in p.items():
+            if (
+                isinstance(key, tuple)
+                and len(key) >= 2
+                and key[0] == device_index
+                and key[1] == torch.float16
+                and isinstance(candidate, torch.Tensor)
+                and candidate.device == weight.device
+                and candidate.dtype == torch.float16
+                and candidate.numel() >= elements
+                and (best is None or candidate.numel() > best.numel())
+            ):
+                best = candidate
+    if best is not None:
+        return best
     # Never replace a live allocation: prepared layers retain its raw pointer.
     cache_key = (
         (device_index, torch.float16)
         if elements == _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS
         else (device_index, torch.float16, elements)
     )
-    workspace = sm70_layer_workspaces.workspace_pool(
-        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
-    ).get(cache_key)
-    if workspace is not None:
-        return workspace
     try:
         workspace = torch.empty(
             (elements,),
@@ -422,9 +457,9 @@ def _get_sm70_fp8_prefill_exact_dense_workspace(
             "falling back to TurboMind FP8."
         )
         return None
-    sm70_layer_workspaces.workspace_pool(
-        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
-    )[cache_key] = workspace
+    pool[cache_key] = workspace
+    if pool is not _sm70_fp8_prefill_dense_workspaces:
+        _sm70_fp8_prefill_dense_workspaces[cache_key] = workspace
     return workspace
 
 
@@ -486,7 +521,7 @@ def _sm70_fp8_prefill_visible_dense_mm(
         device_index = torch.accelerator.current_device_index()
     elements = max(
         _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS,
-        _engine_fp8_prefill_ceiling_elements(),
+        _engine_fp8_prefill_ceiling_elements(device_index),
         weight.numel(),
     )
     cache_key = (
@@ -974,14 +1009,16 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
             and hasattr(torch.ops._C, "fp8_gemm_sm70_prefill_prescaled_out")
             and _is_sm70_fp8_exact_8k_prefill_layer(layer)
         ):
-            layer.register_buffer(
-                "sm70_fp8_prefill_prescaled_scales",
-                tm_scales.mul(256),
-                persistent=False,
-            )
-            logger.info_once(
-                "SM70 block-FP8 exact-8K pre-scaled projection path enabled."
-            )
+            prescaled_prefill = tm_scales.mul(256)
+            if torch.isfinite(prescaled_prefill).all():
+                layer.register_buffer(
+                    "sm70_fp8_prefill_prescaled_scales",
+                    prescaled_prefill,
+                    persistent=False,
+                )
+                logger.info_once(
+                    "SM70 block-FP8 exact-8K pre-scaled projection path enabled."
+                )
         if (
             self.policy.prefill_exact_dense
             and hasattr(torch.ops._C, "fp8_gemm_sm70_prefill_dispatch_out")
@@ -1443,6 +1480,18 @@ def dispatch_channel_rows(
                 gated_silu,
             )
         return
+    if (
+        rows >= 256
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and codes.numel() <= workspace.numel()
+        and not torch.cuda.is_current_stream_capturing()
+        and has_sm70_27b_prefill_ops()
+    ):
+        fast_fp8_prefill_out(out, workspace, x, codes, scales, gated_silu)
+        return
+    drain_prefill_prefetcher(x.device)
     call_native(
         sm70_ops.fp8_qpn8_dispatch_sm70_out,
         native_policy,

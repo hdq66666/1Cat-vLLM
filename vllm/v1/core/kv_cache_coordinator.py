@@ -114,7 +114,8 @@ class KVCacheCoordinator(ABC):
         sparse_mamba = bool(self.drop_eagle_group_ids) and any(
             isinstance(m.kv_cache_spec, MambaSpec)
             and m.kv_cache_spec.mamba_cache_mode == "align"
-            and m.block_size == alignment
+            and alignment > 0
+            and alignment % m.block_size == 0
             for m in mamba
         )
         for manager in self.single_type_managers:
@@ -155,6 +156,7 @@ class KVCacheCoordinator(ABC):
         request: Request,
         num_tokens: int,
         alignment: int | None = None,
+        computed_horizon: int | None = None,
     ) -> None:
         if isinstance(manager, MambaManager):
             alignment = alignment or manager.block_size
@@ -164,6 +166,7 @@ class KVCacheCoordinator(ABC):
                 alignment_tokens=alignment,
                 retention_interval=self.retention_interval,
                 replay_boundaries=self.get_replay_boundaries(request, alignment),
+                computed_horizon=computed_horizon,
             )
         else:
             manager.cache_blocks(request, num_tokens, alignment_tokens=alignment)
@@ -697,7 +700,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     aligned_num_computed_tokens + manager.block_size,
                 )
             self._cache_manager_blocks(
-                manager, request, num_tokens_to_cache, self.lcm_block_size
+                manager,
+                request,
+                num_tokens_to_cache,
+                self.lcm_block_size,
+                computed_horizon=num_computed_tokens,
             )
 
     def find_longest_cache_hit(

@@ -98,14 +98,44 @@ def _token_list(rendered: Any) -> list[int]:
     return list(rendered)
 
 
-def _count_reasoning_tokens(reasoning_parser, token_ids_per_choice) -> int | None:
+def _prompt_opened_unclosed_reasoning(
+    reasoning_parser: Any, prompt_token_ids: GenericSequence[int] | None
+) -> bool:
+    if not prompt_token_ids:
+        return False
+    start_id = getattr(reasoning_parser, "start_token_id", None)
+    end_id = getattr(reasoning_parser, "end_token_id", None)
+    if start_id is None or end_id is None:
+        return False
+    last_start = -1
+    last_end = -1
+    for idx, tid in enumerate(prompt_token_ids):
+        if tid == start_id:
+            last_start = idx
+        elif tid == end_id:
+            last_end = idx
+    return last_start > last_end
+
+
+def _count_reasoning_tokens(
+    reasoning_parser,
+    token_ids_per_choice,
+    prompt_token_ids: GenericSequence[int] | None = None,
+) -> int | None:
     if reasoning_parser is None or token_ids_per_choice is None:
         return None
-    counts = [
-        reasoning_parser.count_reasoning_tokens(ids)
-        for ids in token_ids_per_choice
-        if ids
-    ]
+    prompt_open = _prompt_opened_unclosed_reasoning(reasoning_parser, prompt_token_ids)
+    end_id = getattr(reasoning_parser, "end_token_id", None)
+    counts = []
+    for ids in token_ids_per_choice:
+        if not ids:
+            continue
+        cnt = reasoning_parser.count_reasoning_tokens(ids)
+        if cnt == 0 and prompt_open and (end_id is None or end_id not in ids):
+            # Prompt opened reasoning (e.g. Qwen3.5/3.8 `<think>\n`) and
+            # generation stopped before emitting `</think>` (finish=length).
+            cnt = len(ids)
+        counts.append(cnt)
     return sum(counts) if counts else None
 
 
@@ -168,12 +198,13 @@ class _PrefixCacheBoundaries:
         kwargs = _PrefixCacheBoundaries._normalize_kwargs(
             tokenizer, chat_template, kwargs
         )
+        if chat_template is not None:
+            kwargs["chat_template"] = chat_template
         try:
             return _token_list(
                 tokenizer.apply_chat_template(
                     messages,
                     tools=tools,
-                    chat_template=chat_template,
                     add_generation_prompt=generation,
                     tokenize=True,
                     **kwargs,
@@ -393,12 +424,10 @@ class _PrefixCacheBoundaries:
                 dumped_tools,
                 tools_digest=tools_digest,
             )
-            if (
-                system
-                and len(system) < n
-                and tuple(prompt_token_ids[: len(system)]) == system
-            ):
-                boundaries.append(len(system))
+            if system:
+                common = self._common_prefix_len(prompt_token_ids, system)
+                if 64 <= common < n:
+                    boundaries.append(common)
             if dumped_tools and sys_msgs:
                 tools_only = self._system_prompt(
                     tokenizer,
@@ -1353,6 +1382,7 @@ class OpenAIServingChat(OpenAIServing):
         sent_tool_calls: list[dict[int, StreamedToolCall]] = [
             {} for _ in range(num_choices)
         ]
+        sent_content_parts: list[list[str]] = [[] for _ in range(num_choices)]
         num_prompt_tokens = 0
         num_cached_tokens = None
         if self.use_harmony:
@@ -1448,7 +1478,10 @@ class OpenAIServingChat(OpenAIServing):
                     continue
                 if reasoning_parser is not None:
                     raw_reasoning, raw_content = reasoning_parser.extract_reasoning(
-                        full_raw_text, request=request
+                        reasoning_parser.prepare_first_output_text(
+                            full_raw_text, generated_ids_per_choice[i]
+                        ),
+                        request=request,
                     )
                 else:
                     raw_reasoning, raw_content = None, full_raw_text
@@ -1457,23 +1490,15 @@ class OpenAIServingChat(OpenAIServing):
                     for _, tc in sorted(sent_tool_calls[i].items())
                     if tc.name
                 ]
-                visible_content = raw_content or ""
-                choice_parser = parsers[i] if i < len(parsers) else None
-                choice_tool_parser = (
-                    choice_parser.tool_parser if choice_parser is not None else None
-                )
+                streamed_content = "".join(sent_content_parts[i])
                 if streamed_tcs and (
                     tool_choice_function_name or request.tool_choice == "required"
                 ):
                     visible_content = ""
-                elif (
-                    streamed_tcs and visible_content and choice_tool_parser is not None
-                ):
-                    extracted = choice_tool_parser.extract_tool_calls(
-                        visible_content, request=request
-                    )
-                    if extracted.tools_called:
-                        visible_content = extracted.content or ""
+                elif streamed_tcs:
+                    visible_content = streamed_content
+                else:
+                    visible_content = streamed_content or (raw_content or "")
                 reasoning_done = (
                     True
                     if reasoning_parser is None
@@ -1864,9 +1889,24 @@ class OpenAIServingChat(OpenAIServing):
                             text = previous_texts[i]
                             if reasoning_parser is not None:
                                 _, content = reasoning_parser.extract_reasoning(
-                                    text, request=request
+                                    reasoning_parser.prepare_first_output_text(
+                                        text, generated_ids_per_choice[i]
+                                    ),
+                                    request=request,
                                 )
                                 text = content or ""
+                            if (
+                                output.finish_reason == "length"
+                                and text
+                                and "<tool_call>" in text
+                            ):
+                                last_open = text.rfind("<tool_call>")
+                                last_close = text.rfind("</tool_call>")
+                                if (
+                                    last_open > last_close
+                                    and "</function>" not in text[last_open:]
+                                ):
+                                    text = text[:last_open]
                             delta_message, flushed = flush_tool_calls(
                                 tool_parser,
                                 text,
@@ -2009,6 +2049,8 @@ class OpenAIServingChat(OpenAIServing):
                     record_tool_calls(
                         choice_data.delta.tool_calls or [], sent_tool_calls[i]
                     )
+                    if choice_data.delta.content:
+                        sent_content_parts[i].append(choice_data.delta.content)
                     chunk = ChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
@@ -2044,6 +2086,7 @@ class OpenAIServingChat(OpenAIServing):
             reasoning_tokens = _count_reasoning_tokens(
                 reasoning_parser,
                 generated_ids_per_choice if reasoning_parser is not None else None,
+                prompt_token_ids=last_prompt_token_ids,
             )
             # once the final token is handled, if stream_options.include_usage
             # is sent, send the usage
@@ -2254,7 +2297,10 @@ class OpenAIServingChat(OpenAIServing):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning(
-                    output.text, request=request
+                    reasoning_parser.prepare_first_output_text(
+                        output.text, output.token_ids
+                    ),
+                    request=request,
                 )
                 raw_reasoning = reasoning
                 if not request.include_reasoning:
@@ -2566,7 +2612,9 @@ class OpenAIServingChat(OpenAIServing):
         )
 
         reasoning_tokens = _count_reasoning_tokens(
-            reasoning_parser, [output.token_ids for output in final_res.outputs]
+            reasoning_parser,
+            [output.token_ids for output in final_res.outputs],
+            prompt_token_ids=final_res.prompt_token_ids,
         )
         if reasoning_tokens is not None:
             usage.completion_tokens_details = CompletionTokenUsageInfo(

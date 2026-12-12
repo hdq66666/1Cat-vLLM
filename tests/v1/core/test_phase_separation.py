@@ -365,6 +365,37 @@ def test_split_mtp_phase_pure_eliminates_mixed_steps_and_falls_back_on_full_kv(
     _finish_step(scheduler, step6)
 
 
+def test_phase_pure_short_tail_behind_long_prefill_serves_streams(
+    monkeypatch, local_model_config
+):
+    monkeypatch.setenv("VLLM_SM70_PHASE_SEPARATION", "0")
+    scheduler = create_scheduler(
+        model=local_model_config,
+        max_num_seqs=4,
+        max_num_batched_tokens=1104,
+        max_model_len=8192,
+        long_prefill_token_threshold=1024,
+        num_blocks=32,
+        block_size=1024,
+        async_scheduling=True,
+        skip_tokenizer_init=True,
+        split_mtp_phase_pure=True,
+        split_mtp_prefill_cap=1024,
+    )
+    for name, length in (("stream", 16), ("long", 7603), ("short", 106)):
+        req = create_requests(1, num_tokens=length, max_tokens=32, req_ids=[name])[0]
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"stream": 16, "long": 1024, "short": 64}
+    _finish_step(scheduler, first)
+
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens == {"long": 982, "short": 42}
+    _finish_step(scheduler, prefill)
+    decode = scheduler.schedule()
+    assert decode.num_scheduled_tokens == {"stream": 1, "short": 1}
+
+
 def test_phase_pure_auto_enabled_for_zero_mixed_latency_and_short_warm_turns(
     monkeypatch, local_model_config
 ):
@@ -467,3 +498,11 @@ def test_split_mtp_phase_pure_preserves_large_block_alignment_at_long_context(
     p_long = scheduler.schedule()
     assert p_long.num_scheduled_tokens == {"long_64k": 2048}
     assert scheduler._split_mtp_decode_steps_due == 4
+
+    # Dense hybrid models (e.g. 27B without QSA host-KV / HCX) step down to
+    # 1024/512 sub-block chunks at >=16K / >=49K so 64K prefill does not stall
+    # resident decoders for >700 ms.
+    scheduler._split_mtp_preserve_block_floor = False
+    scheduler._split_mtp_decode_steps_due = 0
+    p_dense_long = scheduler.schedule()
+    assert p_dense_long.num_scheduled_tokens == {"long_64k": 512}

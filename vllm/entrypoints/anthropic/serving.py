@@ -464,6 +464,9 @@ class AnthropicServingMessages(OpenAIServingChat):
             temperature=anthropic_request.temperature,
             top_p=anthropic_request.top_p,
             top_k=anthropic_request.top_k,
+            presence_penalty=anthropic_request.presence_penalty,
+            frequency_penalty=anthropic_request.frequency_penalty,
+            repetition_penalty=anthropic_request.repetition_penalty,
             kv_transfer_params=anthropic_request.kv_transfer_params,
             chat_template_kwargs=resolved_chat_kwargs,
             include_reasoning=include_reasoning,
@@ -669,11 +672,22 @@ class AnthropicServingMessages(OpenAIServingChat):
             )
 
         for tool_call in choice.message.tool_calls:
+            raw_args = tool_call.function.arguments
+            if not raw_args:
+                parsed_input: dict[str, Any] = {}
+            else:
+                try:
+                    loaded = json.loads(raw_args)
+                    parsed_input = (
+                        loaded if isinstance(loaded, dict) else {"value": loaded}
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    parsed_input = {"raw": raw_args}
             anthropic_tool_call = AnthropicContentBlock(
                 type="tool_use",
                 id=tool_call.id,
                 name=tool_call.function.name,
-                input=json.loads(tool_call.function.arguments),
+                input=parsed_input,
             )
             content += [anthropic_tool_call]
 

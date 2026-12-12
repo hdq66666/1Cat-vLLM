@@ -15,6 +15,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
@@ -26,6 +27,18 @@ from ..common.qsa_cache import (
     canonical_qsa_rope_positions,
 )
 from .ops.qsa_pre_indexer import qsa_pre_indexer
+
+
+def _unfused_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, epsilon: float
+) -> torch.Tensor:
+    if x.is_cuda and current_platform.is_device_capability(
+        70, device_id=x.device.index or 0
+    ):
+        return GemmaRMSNorm._forward_static_no_residual(weight, epsilon, x)
+    from flashinfer.norm import gemma_rmsnorm
+
+    return gemma_rmsnorm(x, weight, epsilon)
 
 
 def apply_qsa_rope(
@@ -134,7 +147,7 @@ class QSAIndexer(nn.Module):
         parallel = vllm_config.parallel_config
         if (
             vllm_config.kernel_config.sm70_sparse.qsa_prefill_tp_rows
-            and parallel.tensor_parallel_size == 4
+            and parallel.tensor_parallel_size in (2, 4)
             and parallel.decode_context_parallel_size in (1, 2)
             and parallel.prefill_context_parallel_size == 1
         ):
@@ -237,6 +250,12 @@ class QSAIndexer(nn.Module):
             qsa_store_cache_rows,
         )
 
+        if self.skip_topk and out is not None:
+            # Draft steps >= 1 reuse step-0 top-k indices; their speculative
+            # raw/compressed key slots are never read during drafting and are
+            # overwritten by the accepted tokens on the next round's step 0.
+            return out
+
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
         hidden_states = hidden_states[:num_tokens]
@@ -269,6 +288,11 @@ class QSAIndexer(nn.Module):
                         positions[..., (7 - rk) * h_step : (8 - rk) * h_step],
                     ),
                     dim=-1,
+                )
+            elif folded8_pair is not None:
+                raise RuntimeError(
+                    "QSAIndexer received a folded-8 prefill stub without an active "
+                    "TP4 fused pre-indexer contract."
                 )
             else:
                 projected_q, raw_keys = hidden_states.split(
@@ -321,13 +345,12 @@ class QSAIndexer(nn.Module):
                     else None
                 ),
                 q_positions=q_positions_override,
+                skip_q=not select,
             )
         else:
             # Unfused reference path
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
+            q = _unfused_gemma_rmsnorm(
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
@@ -356,7 +379,7 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
+            compressed_keys = _unfused_gemma_rmsnorm(
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
@@ -410,6 +433,87 @@ class QSAIndexer(nn.Module):
             seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
             q_already_folded8=q_already_folded8,
         )
+
+    def select_from_prepared_q(
+        self,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        allow_direct_union: bool = False,
+    ) -> tuple[
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Run compressed-key scoring + Top-K after pre-indexer already prepared `q`."""
+        metadata = self._metadata()
+        if metadata is None:
+            out.fill_(-1)
+            return out, None
+        _, compressed_metadata = metadata
+        compressed_key_cache = self.compressed_key_cache.kv_cache
+        num_tokens = q.shape[0]
+        nreq = int(compressed_metadata.block_table.shape[0])
+        if (
+            allow_direct_union
+            and self.shared_key_scoring
+            and self.token_topk == 2048
+            and self.compress_ratio == 4
+            and 1 <= nreq <= 8
+            and num_tokens >= nreq
+            and (num_tokens % nreq) == 0
+            and (num_tokens // nreq) <= 8
+        ):
+            import math
+
+            from .ops.qsa_shared_key import maybe_shared_key_topk_union
+
+            capacity_columns = (
+                compressed_metadata.block_table.shape[1] * compressed_key_cache.shape[1]
+            )
+            bounded_columns = capacity_columns
+            if (
+                compressed_metadata.max_seq_len is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                live_bound = max(
+                    self.token_topk // self.compress_ratio,
+                    (compressed_metadata.max_seq_len + self.compress_ratio - 1)
+                    // self.compress_ratio,
+                )
+                bounded_columns = min(capacity_columns, ((live_bound + 3) // 4) * 4)
+            union = maybe_shared_key_topk_union(
+                q,
+                compressed_key_cache,
+                compressed_metadata.block_table,
+                compressed_metadata.token_to_req[:num_tokens],
+                compressed_metadata.logical_positions[:num_tokens],
+                compressed_metadata.seq_lens,
+                self.compress_ratio,
+                bounded_columns,
+                math.sqrt(q.shape[2]),
+            )
+            if union is not None:
+                return None, union
+
+        from .ops.qsa import qsa_select_paged_tokens
+
+        selected = qsa_select_paged_tokens(
+            q,
+            compressed_key_cache,
+            compressed_metadata.block_table,
+            compressed_metadata.token_to_req[:num_tokens],
+            compressed_metadata.logical_positions[:num_tokens],
+            compressed_metadata.seq_lens,
+            self.token_topk,
+            self.compress_ratio,
+            out,
+            query_start_loc_cpu=compressed_metadata.query_start_loc_cpu,
+            shared_key_scoring=self.shared_key_scoring,
+            max_seq_len=compressed_metadata.max_seq_len,
+            tp_group=self.prefill_tp_group,
+            seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
+        )
+        return selected, None
 
     def write_and_select_rows(
         self,
@@ -481,10 +585,8 @@ class QSAIndexer(nn.Module):
                 ),
             )
         else:
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
+            q = _unfused_gemma_rmsnorm(
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
@@ -513,7 +615,7 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
+            compressed_keys = _unfused_gemma_rmsnorm(
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,

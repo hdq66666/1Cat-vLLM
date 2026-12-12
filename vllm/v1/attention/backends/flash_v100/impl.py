@@ -288,11 +288,18 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
             requested = runtime_resources_for(engine).get("gpu_memory_budget_bytes")
             if requested is None:
-                raise RuntimeError(
-                    "automatic FP8 bridge budgeting requires the GPU "
-                    "worker memory snapshot; initialize the worker or set "
-                    "fp8_bridge_workspace_bytes/fp8_bridge_head_groups"
+                logger.warning_once(
+                    "FP8 bridge workspace: no GPU memory snapshot at init; "
+                    "skipping automatic budgeting. Set fp8_bridge_workspace_"
+                    "bytes or fp8_bridge_head_groups to enable.",
+                    scope="process",
                 )
+                return
+            # Allocate 1/32 of the GPU memory budget (~410-461 MiB on 16 GB
+            # V100, ~850-922 MiB on 32 GB V100) for the shared FP16 prefill
+            # bridge. Never cap below 1 KV head @ 256K (~280 MiB), otherwise
+            # head_groups drops to 0 and all long-context prefills silently
+            # collapse onto slow Triton unified_attention (3x-15x slower).
             budget = requested // 32
         self.fp8_bridge_workspace_plan = _config.Fp8BridgeWorkspacePlan.build(
             budget_bytes=budget,
@@ -304,6 +311,19 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             head_size=self.head_size,
         )
         self.fp8_bridge_head_groups = self.fp8_bridge_workspace_plan.head_groups
+        if self.fp8_bridge_head_groups == 0:
+            logger.warning_once(
+                "FLASH_ATTN_V100 %s prefill bridge disabled because "
+                "fp8_bridge_workspace_bytes=%d MiB is smaller than one KV-head "
+                "group for max_model_len=%d (will fall back to slow paged/Triton "
+                "prefill). Pass --attention-config "
+                '\'{"flash_v100":{"fp8_bridge_workspace_bytes":335544320}}\' '
+                "or reduce --max-model-len to re-enable.",
+                self.kv_cache_dtype,
+                budget >> 20,
+                engine.model_config.max_model_len,
+                scope="process",
+            )
 
     def _initialize_prefill_policy(self):
         paged_prefill_enable = _config.options().value("enable_paged_prefill")

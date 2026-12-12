@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import os
 from collections.abc import Mapping
 from typing import Any, cast
@@ -10,7 +11,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import get_dflash_model_draft_tokens
+from vllm.config.speculative import (
+    get_dflash_model_draft_tokens,
+    get_dflash_sample_from_anchor,
+)
 from vllm.diagnostics import diagnostic_channel, diagnostics_for
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -28,7 +32,10 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
-from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    clone_draft_compilation_config,
+    load_dflash_model,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
@@ -47,18 +54,26 @@ def _is_context_only_prefill(input_batch: InputBatch) -> bool:
 
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    uses_independent_draft_attn_groups = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
+        self._wrote_req_state_draft_tokens = False
 
         # A lookup-augmented DFlash2 proposal may be wider than the checkpoint
         # block. The model still emits only its trained block; lookup fills the
         # remaining target-verification positions.
+        # Fill-in layout: bonus + K mask queries (1 + K).
+        # Anchor-first layout (`sample_from_anchor=True`): K queries where the
+        # anchor query itself predicts the first draft token (upstream vllm#68827).
         self.draft_block = get_dflash_model_draft_tokens(self.speculative_config)
-        self.num_query_per_req = 1 + self.draft_block
+        self.sample_from_anchor = get_dflash_sample_from_anchor(self.speculative_config)
+        self.num_query_per_req = (
+            self.draft_block if self.sample_from_anchor else 1 + self.draft_block
+        )
         draft_query_capacity = self.max_num_reqs * self.num_query_per_req
         if draft_query_capacity > self.max_num_tokens:
             # The target's token budget and the draft query batch are disjoint.
@@ -96,20 +111,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.requires_non_causal = dflash_has_any_non_causal(
             self.draft_model_config.hf_config
         )
-
-        # Whether the anchor query position is itself a prediction. DFlash default uses
-        # the anchor as the bonus token (only mask tokens predict); DSpark samples from
-        # the anchor and the N-1 mask token positions. See _prepare_dflash_inputs_kernel
-        dflash_config = (
-            getattr(self.draft_model_config.hf_config, "dflash_config", None) or {}
-        )
-        if dflash_config.get("sample_from_anchor", False):
-            raise ValueError(
-                "sample_from_anchor=True is not supported for DFlash. "
-                "DFlash uses a fixed 1+N query layout where the anchor "
-                "is the bonus token."
-            )
-        self.sample_from_anchor = False
 
         # Context positions for the K/V precompute. Populated by
         # prepare_dflash_inputs, and processed by the model's
@@ -271,11 +272,19 @@ class DFlashSpeculator(DraftModelSpeculator):
     @property
     def attn_vllm_config(self) -> VllmConfig:
         # The draft's attention differs from the target's in causality.
+        # Isolate mutable policy sub-configs so draft __post_init__ does not
+        # clobber the target model's offload_config.ple.active or kernel hash
+        # fields (which causes AOT compile-cache hash collisions).
         derived = replace(
             self.vllm_config,
             is_speculative_draft=True,
             model_config=self.draft_model_config,
             parallel_config=self.speculative_config.draft_parallel_config,
+            offload_config=copy.deepcopy(self.vllm_config.offload_config),
+            kernel_config=copy.deepcopy(self.vllm_config.kernel_config),
+            compilation_config=clone_draft_compilation_config(
+                self.vllm_config.compilation_config
+            ),
             attention_config=replace(
                 self.vllm_config.attention_config,
                 use_non_causal=self.requires_non_causal,
@@ -504,7 +513,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         if not self.draft_attn_layer_names:
             return None
         assert num_query_per_req is None  # Omitted for DFlash, read from self instead
-        if dcp_local_seq_lens is None and self.block_tables.cp_size > 1:
+        draft_dcp_sharded = any(
+            self.block_tables._dcp_sharded[gid] for gid in self.draft_kv_cache_group_ids
+        )
+        if (
+            dcp_local_seq_lens is None
+            and self.block_tables.cp_size > 1
+            and draft_dcp_sharded
+        ):
             prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
                 self.input_buffers.seq_lens,
@@ -548,11 +564,25 @@ class DFlashSpeculator(DraftModelSpeculator):
     def _apply_ngram_assist(self, num_reqs: int) -> None:
         """Override model proposals for ngram-hit rows, if configured."""
 
-    def _combine_aux_hidden_states(self, aux_hidden_states: list[torch.Tensor]):
+    def _combine_aux_hidden_states(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        out: torch.Tensor | None = None,
+    ):
         combine_aux = getattr(self.model, "combine_aux_hidden_states", None)
         if combine_aux is not None:
+            if out is not None:
+                code = getattr(combine_aux, "__code__", None)
+                if code is not None and "out" in code.co_varnames:
+                    return combine_aux(aux_hidden_states, out=out)
             return combine_aux(aux_hidden_states)
-        return self.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+        combined = torch.cat(aux_hidden_states, dim=-1)
+        combine_hidden = self.model.combine_hidden_states
+        if out is not None:
+            code = getattr(combine_hidden, "__code__", None)
+            if code is not None and "out" in code.co_varnames:
+                return combine_hidden(combined, out=out)
+        return combine_hidden(combined)
 
     @torch.inference_mode()
     def propose(
@@ -587,6 +617,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         all_token_ids_cpu: np.ndarray | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
+        self._wrote_req_state_draft_tokens = False
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * self.num_query_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
@@ -647,13 +678,24 @@ class DFlashSpeculator(DraftModelSpeculator):
                     aux_stats,
                 )
             with record_function_or_nullcontext("dflash: project target hidden"):
-                hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
+                if num_target_tokens > 2048:
+                    aux_inputs = (
+                        aux_hidden_states
+                        if aux_hidden_states[0].shape[0] == num_target_tokens
+                        else [h[:num_target_tokens] for h in aux_hidden_states]
+                    )
+                    hidden_states = self._combine_aux_hidden_states(
+                        aux_inputs, out=self.hidden_states[:num_target_tokens]
+                    )
+                else:
+                    hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
         else:
             hidden_states = last_hidden_states
-        with record_function_or_nullcontext("dflash: stage target hidden"):
-            self.hidden_states[:num_target_tokens].copy_(
-                hidden_states[:num_target_tokens]
-            )
+        if hidden_states.data_ptr() != self.hidden_states.data_ptr():
+            with record_function_or_nullcontext("dflash: stage target hidden"):
+                self.hidden_states[:num_target_tokens].copy_(
+                    hidden_states[:num_target_tokens]
+                )
         if (
             getattr(self, "_debug_proposal_stages", False)
             and getattr(self, "_debug_real_proposal", False)
@@ -699,6 +741,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Support multiple draft KV cache groups by preparing inputs once for each
         with record_function_or_nullcontext("dflash: prepare inputs"):
             for i, gid in enumerate(self.draft_kv_cache_group_ids):
+                group_dcp = self.block_tables._dcp_sharded[gid]
+                group_cp_size = self.block_tables.cp_size if group_dcp else 1
+                group_cp_rank = self.block_tables.cp_rank if group_dcp else 0
                 prepare_dflash_inputs(
                     self.input_buffers,
                     query_slot_mappings[gid],
@@ -718,8 +763,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                     seeds,
                     self.block_tables.input_block_tables[gid],
                     self.block_tables.kernel_block_sizes[gid],
-                    self.block_tables.cp_rank,
-                    self.block_tables.cp_size,
+                    group_cp_rank,
+                    group_cp_size,
                     self.block_tables.cp_interleave,
                     self.parallel_drafting_token_id,
                     self.num_query_per_req,
@@ -831,6 +876,12 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self._debug_proposal_stage("query and selector end")
         self._apply_ngram_assist(num_reqs)
+        if (
+            not dummy_run
+            and getattr(self, "_generates_req_state_draft_tokens", False)
+            and getattr(self, "_ngram_num_hits", 0) == 0
+        ):
+            self._wrote_req_state_draft_tokens = True
         self._debug_dump_real_proposal(
             input_batch,
             last_hidden_states,

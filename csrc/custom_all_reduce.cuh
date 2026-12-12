@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sm70_turbomind/ops/sm70_tp4_mailbox.cuh"
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -106,8 +108,10 @@ constexpr size_t kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes =
 constexpr size_t kSm70Tp4PushAllreduceQwen38M2Bytes = 2 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M4Bytes = 4 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M8Bytes = 8 * 2560 * sizeof(half);
+constexpr int kSm70Tp4PushAllreduceMaxTiles =
+    kSm70Tp4PushAllreduceMaxBytes / (kSm70Tp4PushAllreduceThreads * 16);
 constexpr size_t kSm70Tp4PushAllreduceSignalBytes =
-    ((kSm70Tp4PushAllreduceBlocks * sizeof(uint32_t) + 127) / 128) * 128;
+    ((kSm70Tp4PushAllreduceMaxTiles * sizeof(uint32_t) + 127) / 128) * 128;
 constexpr size_t kSm70Tp4PushAllreduceGenericBufferBytes =
     kSm70Tp4PushAllreduceSignalBytes + kSm70Tp4PushAllreduceEpochs *
                                            kSm70Tp4PushAllreduceWorldSize *
@@ -253,6 +257,14 @@ inline bool sm70_qwen4exp_verify_batch_bytes(size_t bytes) {
          bytes <= kSm70Tp4PushAllreduceM32Bytes;
 }
 
+// Qwen4-35B-A3B (H2048 FP16 = 4096 B/row = 2 tiles/row) decode and MTP4
+// verification batches across M=1..80 (up to the 320-KiB buffer capacity).
+inline bool sm70_qwen4_h2048_bytes(size_t bytes) {
+  constexpr size_t row_bytes = 2048 * sizeof(half);
+  return bytes >= row_bytes && bytes <= kSm70Tp4PushAllreduceM32Bytes &&
+         bytes % row_bytes == 0;
+}
+
 inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
                                           size_t bytes,
                                           bool allow_generic = false,
@@ -311,7 +323,8 @@ inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
     }
     return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
   }
-  if (batch_enabled && sm70_qwen4exp_verify_batch_bytes(bytes)) {
+  if (batch_enabled && (sm70_qwen4exp_verify_batch_bytes(bytes) ||
+                        sm70_qwen4_h2048_bytes(bytes))) {
     // The push kernels stride over the payload, so larger batches reuse the
     // persistent per-block epochs.
     return static_cast<int>(
@@ -328,9 +341,11 @@ inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
 }
 
 inline int sm70_tp4_push_allreduce_threads(size_t bytes) {
-  // Preserve the qualified smaller-message geometry. Larger captured decode
-  // messages reuse the same two-epoch protocol with fewer packs per thread.
-  return bytes > kSm70Tp4PushAllreduceM32Bytes
+  // Per-128-pack-tile epochs keep every packed offset mapped to an invariant
+  // epoch word across mixed-size calls, so larger captured decode messages
+  // safely use 256 threads/block (fewer serial push-poll rounds and higher
+  // NVLink write concurrency without epoch desync).
+  return bytes > kSm70Tp4PushAllreduceM16Bytes
              ? 2 * kSm70Tp4PushAllreduceThreads
              : kSm70Tp4PushAllreduceThreads;
 }
@@ -927,90 +942,205 @@ DINLINE P sm70_push_reduce_partition(P (&values)[4], int owner) {
   }
 }
 
+DINLINE char* sm70_push_pick_ptr(const RankData& rd, int r) {
+  return const_cast<char*>(reinterpret_cast<const char*>(
+      (r == 0)
+          ? rd.ptrs[0]
+          : ((r == 1) ? rd.ptrs[1] : ((r == 2) ? rd.ptrs[2] : rd.ptrs[3]))));
+}
+
+DINLINE bool sm70_push_has_sentinel_u4(uint4 b) {
+  constexpr uint32_t s = 0x7f7f7f7fu;
+  return (__vcmpeq2(b.x, s) | __vcmpeq2(b.y, s) | __vcmpeq2(b.z, s) |
+          __vcmpeq2(b.w, s)) != 0u;
+}
+
+DINLINE uint32_t sm70_push_escape_u32(uint32_t w) {
+  if ((w & 0xffffu) == kSm70Tp4PushAllreduceSentinel)
+    w = (w & 0xffff0000u) | 0x7e00u;
+  if ((w >> 16) == kSm70Tp4PushAllreduceSentinel)
+    w = (w & 0x0000ffffu) | 0x7e000000u;
+  return w;
+}
+
+DINLINE uint4 sm70_push_escape_u4(uint4 b) {
+  if (__builtin_expect(sm70_push_has_sentinel_u4(b), 0)) {
+    b.x = sm70_push_escape_u32(b.x);
+    b.y = sm70_push_escape_u32(b.y);
+    b.z = sm70_push_escape_u32(b.z);
+    b.w = sm70_push_escape_u32(b.w);
+  }
+  return b;
+}
+
+DINLINE uint4 sm70_push_ld_vol_u4(const uint4* p) {
+  uint4 b;
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+               : "l"(p));
+  return b;
+}
+
+DINLINE void sm70_push_st_vol_u4(uint4* p, uint4 b) {
+  asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :
+               : "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w), "l"(p));
+}
+
+DINLINE uint32_t sm70_push_sum4_h2_exact(uint32_t w0, uint32_t w1, uint32_t w2,
+                                         uint32_t w3) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&w0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&w1));
+  const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&w2));
+  const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&w3));
+  const half2 h = __float22half2_rn(make_float2(((f0.x + f1.x) + f2.x) + f3.x,
+                                                ((f0.y + f1.y) + f2.y) + f3.y));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+DINLINE uint4 sm70_push_reduce4_u4_exact(uint4 r0, uint4 r1, uint4 r2,
+                                         uint4 r3) {
+  return make_uint4(sm70_push_sum4_h2_exact(r0.x, r1.x, r2.x, r3.x),
+                    sm70_push_sum4_h2_exact(r0.y, r1.y, r2.y, r3.y),
+                    sm70_push_sum4_h2_exact(r0.z, r1.z, r2.z, r3.z),
+                    sm70_push_sum4_h2_exact(r0.w, r1.w, r2.w, r3.w));
+}
+
 template <int ngpus, bool RotatedOrder = false>
-__global__ void __launch_bounds__(1024, 1)
+__global__ void __launch_bounds__(256, 4)
     sm70_cross_device_reduce_1stage_push(RankData push_buffers,
                                          const half* __restrict__ input,
                                          half* __restrict__ output, int rank,
                                          int packed_size) {
   static_assert(ngpus == kSm70Tp4PushAllreduceWorldSize);
+  static_assert(kSm70Tp4PushAllreduceThreads == 128 &&
+                kSm70Tp4PushAllreduceEpochs == 2);
   using P = typename packed_t<half>::P;
-  using A = typename packed_t<half>::A;
 
-  auto* local_storage =
-      const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
-  auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
-  const uint32_t epoch = local_epochs[blockIdx.x];
+  char* const local_storage = sm70_push_pick_ptr(push_buffers, rank);
+  auto* const local_epochs = reinterpret_cast<uint32_t*>(local_storage);
   constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
-  const int epoch_offset = epoch * ngpus * packed_stride;
+  const int p0 = rank ^ 1, p1 = rank ^ 2, p2 = rank ^ 3;
+  char* const b_p0 =
+      sm70_push_pick_ptr(push_buffers, p0) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const b_p1 =
+      sm70_push_pick_ptr(push_buffers, p1) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const b_p2 =
+      sm70_push_pick_ptr(push_buffers, p2) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const l_base = local_storage + kSm70Tp4PushAllreduceSignalBytes;
+  const uint4 empty =
+      make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
+
   const int first_offset = blockIdx.x * blockDim.x + threadIdx.x;
+  const int grid_stride = gridDim.x * blockDim.x;
+  uint32_t last_epoch = 0;
 
-  for (int offset = first_offset; offset < packed_size;
-       offset += gridDim.x * blockDim.x) {
-    P value = reinterpret_cast<const P*>(input)[offset];
-#pragma unroll
-    for (int element = 0; element < P::size; ++element) {
-      sm70_push_escape_sentinel(value.data[element]);
-    }
+  for (int offset = first_offset; offset < packed_size; offset += grid_stride) {
+    const int tile = offset >> 7;
+    const uint32_t epoch = local_epochs[tile];
+    last_epoch = epoch;
+    const size_t ep_bytes =
+        static_cast<size_t>(epoch * ngpus * packed_stride) * sizeof(P);
+    const size_t own_off =
+        ep_bytes + static_cast<size_t>(rank * packed_stride) * sizeof(P);
+    const uint4 val_u4 = sm70_push_escape_u4(
+        __ldg(reinterpret_cast<const uint4*>(input) + offset));
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p0 + own_off) + offset,
+                        val_u4);
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p1 + own_off) + offset,
+                        val_u4);
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p2 + own_off) + offset,
+                        val_u4);
 
-#pragma unroll
-    for (int destination_rank = 0; destination_rank < ngpus;
-         ++destination_rank) {
-      auto* destination_base = const_cast<char*>(
-          reinterpret_cast<const char*>(push_buffers.ptrs[destination_rank]));
-      void* destination = destination_base + kSm70Tp4PushAllreduceSignalBytes +
-                          (epoch_offset + rank * packed_stride) * sizeof(P);
-      sm70_push_store_volatile_16b(value, destination, offset);
-    }
+    uint4* const src_p0 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p0 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
+    uint4* const src_p1 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p1 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
+    uint4* const src_p2 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p2 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
 
-    P peer_values[ngpus];
-    while (true) {
-      bool has_empty_slot = false;
-#pragma unroll
-      for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
-        const void* source =
-            local_storage + kSm70Tp4PushAllreduceSignalBytes +
-            (epoch_offset + source_rank * packed_stride) * sizeof(P);
-        sm70_push_load_volatile_16b(peer_values[source_rank], source, offset);
-#pragma unroll
-        for (int element = 0; element < P::size; ++element) {
-          has_empty_slot |=
-              sm70_push_is_sentinel(peer_values[source_rank].data[element]);
+    uint4 pv0, pv1, pv2;
+    unsigned done = 0u;
+    while (done != 7u) {
+      if ((done & 1u) == 0u) {
+        pv0 = sm70_push_ld_vol_u4(src_p0);
+        if (!sm70_push_has_sentinel_u4(pv0)) {
+          sm70_push_st_vol_u4(src_p0, empty);
+          done |= 1u;
         }
       }
-      if (!has_empty_slot) break;
+      if ((done & 2u) == 0u) {
+        pv1 = sm70_push_ld_vol_u4(src_p1);
+        if (!sm70_push_has_sentinel_u4(pv1)) {
+          sm70_push_st_vol_u4(src_p1, empty);
+          done |= 2u;
+        }
+      }
+      if ((done & 4u) == 0u) {
+        pv2 = sm70_push_ld_vol_u4(src_p2);
+        if (!sm70_push_has_sentinel_u4(pv2)) {
+          sm70_push_st_vol_u4(src_p2, empty);
+          done |= 4u;
+        }
+      }
     }
 
-    P reduced;
+    // Pure-register XOR inverse permutation -> canonical (r0, r1, r2, r3)
+    // eliminates the 96-byte per-thread local-memory stack spill completely.
+    const bool r_bit0 = (rank & 1) != 0;
+    const bool r_bit1 = (rank & 2) != 0;
+    const uint4 a0 = r_bit0 ? pv0 : val_u4;
+    const uint4 a1 = r_bit0 ? val_u4 : pv0;
+    const uint4 a2 = r_bit0 ? pv2 : pv1;
+    const uint4 a3 = r_bit0 ? pv1 : pv2;
+    const uint4 r0 = r_bit1 ? a2 : a0;
+    const uint4 r1 = r_bit1 ? a3 : a1;
+    const uint4 r2 = r_bit1 ? a0 : a2;
+    const uint4 r3 = r_bit1 ? a1 : a3;
+
+    uint4 reduced;
     if constexpr (RotatedOrder) {
-      // The old two-stage path starts each output partition at its owner rank.
-      // Match that FP32 addition order, including cancellation and signed zero.
       const int partition = offset / (packed_size / ngpus);
       const int owner = partition < ngpus ? partition : ngpus - 1;
-      static_assert(ngpus == 4);
-      reduced = sm70_push_reduce_partition<P, A>(peer_values, owner);
+      switch (owner) {
+        case 1:
+          reduced = sm70_push_reduce4_u4_exact(r1, r2, r3, r0);
+          break;
+        case 2:
+          reduced = sm70_push_reduce4_u4_exact(r2, r3, r0, r1);
+          break;
+        case 3:
+          reduced = sm70_push_reduce4_u4_exact(r3, r0, r1, r2);
+          break;
+        default:
+          reduced = sm70_push_reduce4_u4_exact(r0, r1, r2, r3);
+          break;
+      }
     } else {
-      reduced = sm70_push_reduce<P, ngpus, A>(peer_values);
+      reduced = sm70_push_reduce4_u4_exact(r0, r1, r2, r3);
     }
-    reinterpret_cast<P*>(output)[offset] = reduced;
-
-    P empty;
-#pragma unroll
-    for (int element = 0; element < P::size; ++element) {
-      *reinterpret_cast<uint16_t*>(&empty.data[element]) =
-          kSm70Tp4PushAllreduceSentinel;
-    }
-#pragma unroll
-    for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
-      void* source = local_storage + kSm70Tp4PushAllreduceSignalBytes +
-                     (epoch_offset + source_rank * packed_stride) * sizeof(P);
-      sm70_push_store_volatile_16b(empty, source, offset);
-    }
+    reinterpret_cast<uint4*>(output)[offset] = reduced;
   }
 
   __syncthreads();
-  if (threadIdx.x == 0) {
-    local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  if ((threadIdx.x & 127) == 0 && first_offset < packed_size) {
+    if (first_offset + grid_stride >= packed_size) {
+      local_epochs[first_offset >> 7] = last_epoch ^ 1u;
+    } else {
+      for (int offset = first_offset; offset < packed_size;
+           offset += grid_stride) {
+        local_epochs[offset >> 7] ^= 1u;
+      }
+    }
   }
 }
 
@@ -1096,13 +1226,14 @@ __global__ void __launch_bounds__(1024, 1)
   auto* local_storage =
       const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
   auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
-  const uint32_t epoch = local_epochs[blockIdx.x];
   constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
-  const int epoch_offset = epoch * ngpus * packed_stride;
   const int first_offset = blockIdx.x * blockDim.x + threadIdx.x;
 
   for (int offset = first_offset; offset < packed_size;
        offset += gridDim.x * blockDim.x) {
+    const int tile = offset / kSm70Tp4PushAllreduceThreads;
+    const uint32_t epoch = local_epochs[tile];
+    const int epoch_offset = epoch * ngpus * packed_stride;
     P value_a = reinterpret_cast<const P*>(input_a)[offset];
     const P value_b = reinterpret_cast<const P*>(input_b)[offset];
     packed_assign_add(value_a, value_b);
@@ -1157,8 +1288,14 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   __syncthreads();
-  if (threadIdx.x == 0) {
-    local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  if ((threadIdx.x % kSm70Tp4PushAllreduceThreads) == 0 &&
+      first_offset < packed_size) {
+    for (int offset = first_offset; offset < packed_size;
+         offset += gridDim.x * blockDim.x) {
+      const int tile = offset / kSm70Tp4PushAllreduceThreads;
+      local_epochs[tile] =
+          (local_epochs[tile] + 1) % kSm70Tp4PushAllreduceEpochs;
+    }
   }
 }
 
@@ -1516,27 +1653,30 @@ __global__ void __launch_bounds__(Threads, 1)
       const int vector_idx = tid + iter * Threads;
       if (vector_idx >= kVectorsPerRow) continue;
       const int global_vector_idx = vector_row_offset + vector_idx;
-      H4 reduced =
+      const H4 r0 =
           reinterpret_cast<const H4*>(input_dp.ptrs[0])[global_vector_idx];
+      float4 reduced_f =
+          make_float4(__half2float(r0.data[0]), __half2float(r0.data[1]),
+                      __half2float(r0.data[2]), __half2float(r0.data[3]));
 #pragma unroll
       for (int peer = 1; peer < ngpus; ++peer) {
         const H4 peer_value =
             reinterpret_cast<const H4*>(input_dp.ptrs[peer])[global_vector_idx];
-#pragma unroll
-        for (int i = 0; i < kVarianceVectorWidth; ++i) {
-          // NCCL's f16 Sum specialization uses __hadd/__hadd2 at every ring
-          // step. Preserve that FP16 rounding contract instead of accumulating
-          // all four inputs in FP32 and rounding only once.
-          reduced.data[i] = __hadd(reduced.data[i], peer_value.data[i]);
-        }
+        // Accumulate across ranks in FP32 to prevent intermediate FP16
+        // overflow (>65504 -> +/-inf -> NaN in RMS variance) when summing
+        // 4 or 8 partial outputs before adding the FP32 residual.
+        reduced_f.x += __half2float(peer_value.data[0]);
+        reduced_f.y += __half2float(peer_value.data[1]);
+        reduced_f.z += __half2float(peer_value.data[2]);
+        reduced_f.w += __half2float(peer_value.data[3]);
       }
       const float4 residual_value =
           reinterpret_cast<const float4*>(residual)[global_vector_idx];
       float4 value;
-      value.x = __half2float(reduced.data[0]) + residual_value.x;
-      value.y = __half2float(reduced.data[1]) + residual_value.y;
-      value.z = __half2float(reduced.data[2]) + residual_value.z;
-      value.w = __half2float(reduced.data[3]) + residual_value.w;
+      value.x = reduced_f.x + residual_value.x;
+      value.y = reduced_f.y + residual_value.y;
+      value.z = reduced_f.z + residual_value.z;
+      value.w = reduced_f.w + residual_value.w;
       row_values[iter] = value;
       // Keep the public [M, H] residual shape so the compiled model graph does
       // not change shape.  Only this rank's persistent token shard is valid;
@@ -1952,8 +2092,7 @@ __global__ void cross_device_top1_argmax(RankData* _dp, RankSignals sg,
                                          int rank, int rows) {
   barrier_at_start<ngpus>(sg, self_sg, rank);
 
-  const int row = threadIdx.x;
-  if (row < rows) {
+  for (int row = threadIdx.x; row < rows; row += blockDim.x) {
     float best_value = -std::numeric_limits<float>::infinity();
     int64_t best_index = std::numeric_limits<int64_t>::max();
 
@@ -1962,13 +2101,14 @@ __global__ void cross_device_top1_argmax(RankData* _dp, RankSignals sg,
       const float* pair = reinterpret_cast<const float*>(_dp->ptrs[i]);
       const float value = pair[2 * row];
       const int64_t index = static_cast<int64_t>(llrintf(pair[2 * row + 1]));
-      // Match full-vocabulary argmax: NaNs precede finite values, and the
-      // first original vocabulary ID wins among NaNs or equal logits.
+      // Finite logits always outrank NaN; ties and all-NaN rows break by
+      // smallest original vocabulary ID so all TP ranks agree
+      // deterministically.
       const bool value_nan = isnan(value), best_nan = isnan(best_value);
-      if ((value_nan && (!best_nan || index < best_index)) ||
-          (!value_nan && !best_nan &&
-           (value > best_value ||
-            (value == best_value && index < best_index)))) {
+      if (best_index == std::numeric_limits<int64_t>::max() ||
+          (!value_nan && (best_nan || value > best_value ||
+                          (value == best_value && index < best_index))) ||
+          (value_nan && best_nan && index < best_index)) {
         best_value = value;
         best_index = index;
       }
@@ -2128,6 +2268,354 @@ __launch_bounds__(640, 1) void sm70_mtp_row_push_allreduce_gemma_rms_norm(
     float w = weights[i] + 1.0f;
     normalized.data[i] =
         __float2half_rn(__fmul_rn(__fmul_rn(values[i], inverse), w));
+  }
+  reinterpret_cast<P*>(output)[pack] = normalized;
+  if (k16_output != nullptr) {
+    const size_t packed_offset =
+        (static_cast<size_t>(tid >> 1) * gridDim.x + row) * 2 + (tid & 1);
+    reinterpret_cast<P*>(k16_output)[packed_offset] = normalized;
+  }
+}
+
+// Zero-hop receive-only TP4 AllReduce + Gemma RMSNorm paired with a direct-push
+// NVFP4 producer epilogue (nvfp4_qpn2_projection_direct_push_sm70_kernel).
+// All 3 remote peers pushed directly into local inbox during the producer GEMM,
+// eliminating both NVLink hops (push + scatter-broadcast) while preserving the
+// exact rank-order FP32 reduction and 8-warp RMSNorm variance tree.
+template <typename Weight, int Rank>
+__global__ __launch_bounds__(640, 1) void sm70_mtp_row_recv_gemma_rms_norm(
+    const half* __restrict__ input, const float* __restrict__ residual,
+    const Weight* __restrict__ weight, half* __restrict__ output,
+    half* __restrict__ k16_output, float* __restrict__ residual_out,
+    const void* local_buffer, float epsilon) {
+  constexpr int Width = 5120, Stride = kSm70MtpNormRows * Width / 8;
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int pack = row * 640 + tid, column = tid * 8;
+  char* local = const_cast<char*>(reinterpret_cast<const char*>(local_buffer));
+  auto* meta = reinterpret_cast<volatile Sm70MtpNormMeta*>(local);
+  const uint32_t generation = meta->generation[row] + 1;
+  const int epoch = (generation & 1) * 4 * Stride;
+  char* data = local + kSm70MtpNormMetaBytes;
+
+  // Hoist local HBM reads above the inbox check.
+  P own = reinterpret_cast<const P*>(input)[pack];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sm70_push_escape_sentinel(own.data[i]);
+  const float4 ra = reinterpret_cast<const float4*>(residual)[pack * 2];
+  const float4 rb = reinterpret_cast<const float4*>(residual)[pack * 2 + 1];
+  float weights[8];
+  if constexpr (std::is_same_v<Weight, float>) {
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(weight + column));
+    const float4 w1 =
+        __ldg(reinterpret_cast<const float4*>(weight + column) + 1);
+    weights[0] = w0.x;
+    weights[1] = w0.y;
+    weights[2] = w0.z;
+    weights[3] = w0.w;
+    weights[4] = w1.x;
+    weights[5] = w1.y;
+    weights[6] = w1.z;
+    weights[7] = w1.w;
+  } else {
+    const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+    const P packed_weight = *reinterpret_cast<const P*>(&w_u4);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      weights[i] = __half2float(packed_weight.data[i]);
+  }
+  P empty;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    *reinterpret_cast<uint16_t*>(&empty.data[i]) =
+        kSm70Tp4PushAllreduceSentinel;
+
+  P peers[4];
+  peers[Rank] = own;
+  uint32_t arrived = (1u << Rank);
+  while (arrived != 0xfu) {
+#pragma unroll
+    for (int peer = 0; peer < 4; ++peer) {
+      if (peer != Rank && !(arrived & (1u << peer))) {
+        sm70_push_load_volatile_16b(
+            peers[peer], data + (epoch + peer * Stride) * sizeof(P), pack);
+        bool peer_missing = false;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          peer_missing |= sm70_push_is_sentinel(peers[peer].data[i]);
+        if (!peer_missing) arrived |= (1u << peer);
+      }
+    }
+  }
+  const P sum = sm70_push_reduce<P, 4, A>(peers);
+
+  const float rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
+  float values[8];
+  float local_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __fadd_rn(__half2float(sum.data[i]), rv[i]);
+    local_sq = __fadd_rn(local_sq, __fmul_rn(values[i], values[i]));
+  }
+  const float4 v0 = make_float4(values[0], values[1], values[2], values[3]);
+  const float4 v1 = make_float4(values[4], values[5], values[6], values[7]);
+  reinterpret_cast<float4*>(residual_out)[pack * 2] = v0;
+  reinterpret_cast<float4*>(residual_out)[pack * 2 + 1] = v1;
+
+  // All 20 warps reduce sum-of-squares directly in registers (zero 20 KiB SMEM
+  // roundtrip, all 640 threads active).
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sq =
+        __fadd_rn(local_sq, __shfl_down_sync(0xffffffffu, local_sq, offset));
+  }
+  __shared__ float warp_sum[20];
+  __shared__ float inverse;
+  if ((tid & 31) == 0) {
+    warp_sum[tid >> 5] = local_sq;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float total = tid < 20 ? warp_sum[tid] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
+    }
+    if (tid == 0) {
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
+    }
+  }
+  __syncthreads();
+  const float inv = inverse;
+  P normalized;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float w = weights[i] + 1.0f;
+    normalized.data[i] =
+        __float2half_rn(__fmul_rn(__fmul_rn(values[i], inv), w));
+  }
+  reinterpret_cast<P*>(output)[pack] = normalized;
+  if (k16_output != nullptr) {
+    const size_t packed_offset =
+        (static_cast<size_t>(tid >> 1) * gridDim.x + row) * 2 + (tid & 1);
+    reinterpret_cast<P*>(k16_output)[packed_offset] = normalized;
+  }
+  // Defer mailbox sentinel resets off the RMSNorm critical path.
+  // Local L2-coherent non-volatile stores avoid volatile scoreboard stalls;
+  // kernel completion fences them before the next producer layer starts.
+  const uint4 empty_v4 = *reinterpret_cast<const uint4*>(&empty);
+#pragma unroll
+  for (int peer = 0; peer < 4; ++peer) {
+    if (peer != Rank) {
+      __stcg(
+          reinterpret_cast<uint4*>(data + (epoch + peer * Stride) * sizeof(P)) +
+              pack,
+          empty_v4);
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    meta->generation[row] = generation;
+  }
+}
+
+// TP2 DirectPush receive + Gemma RMSNorm (bit-exact with TP2 push norm,
+// 20-warp register reduction + __stcg mailbox reset).
+template <typename Weight, int Rank>
+__global__ __launch_bounds__(640, 1) void sm70_tp2_row_recv_gemma_rms_norm(
+    const half* __restrict__ input, const float* __restrict__ residual,
+    const Weight* __restrict__ weight, half* __restrict__ output,
+    half* __restrict__ k16_output, float* __restrict__ residual_out,
+    const void* local_buffer, float epsilon) {
+  static_assert(Rank == 0 || Rank == 1);
+  constexpr int Peer = 1 - Rank;
+  constexpr int Width = 5120, Stride = kSm70MtpNormRows * Width / 8;
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int pack = row * 640 + tid, column = tid * 8;
+  char* local = const_cast<char*>(reinterpret_cast<const char*>(local_buffer));
+  auto* meta = reinterpret_cast<volatile Sm70MtpNormMeta*>(local);
+  const uint32_t generation = meta->generation[row] + 1;
+  const int epoch = static_cast<int>(generation & 1u) * Stride;
+  char* data = local + kSm70Tp2NormMetaBytes;
+
+  P own = reinterpret_cast<const P*>(input)[pack];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sm70_push_escape_sentinel(own.data[i]);
+  const float4 ra = reinterpret_cast<const float4*>(residual)[pack * 2];
+  const float4 rb = reinterpret_cast<const float4*>(residual)[pack * 2 + 1];
+  float weights[8];
+  if constexpr (std::is_same_v<Weight, float>) {
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(weight + column));
+    const float4 w1 =
+        __ldg(reinterpret_cast<const float4*>(weight + column) + 1);
+    weights[0] = w0.x;
+    weights[1] = w0.y;
+    weights[2] = w0.z;
+    weights[3] = w0.w;
+    weights[4] = w1.x;
+    weights[5] = w1.y;
+    weights[6] = w1.z;
+    weights[7] = w1.w;
+  } else {
+    const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+    const P packed_weight = *reinterpret_cast<const P*>(&w_u4);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      weights[i] = __half2float(packed_weight.data[i]);
+  }
+  P empty;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    *reinterpret_cast<uint16_t*>(&empty.data[i]) =
+        kSm70Tp4PushAllreduceSentinel;
+
+  P peer_val;
+  while (true) {
+    sm70_push_load_volatile_16b(peer_val, data + epoch * sizeof(P), pack);
+    bool missing = false;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      missing |= sm70_push_is_sentinel(peer_val.data[i]);
+    if (!missing) break;
+  }
+
+  P peers[2];
+  peers[Rank] = own;
+  peers[Peer] = peer_val;
+  const P sum = sm70_push_reduce<P, 2, A>(peers);
+
+  const float rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
+  float values[8];
+  float local_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __fadd_rn(__half2float(sum.data[i]), rv[i]);
+    local_sq = __fadd_rn(local_sq, __fmul_rn(values[i], values[i]));
+  }
+  reinterpret_cast<float4*>(residual_out)[pack * 2] =
+      make_float4(values[0], values[1], values[2], values[3]);
+  reinterpret_cast<float4*>(residual_out)[pack * 2 + 1] =
+      make_float4(values[4], values[5], values[6], values[7]);
+
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sq =
+        __fadd_rn(local_sq, __shfl_down_sync(0xffffffffu, local_sq, offset));
+  }
+  __shared__ float warp_sum[20];
+  __shared__ float inverse;
+  if ((tid & 31) == 0) warp_sum[tid >> 5] = local_sq;
+  __syncthreads();
+  if (tid < 32) {
+    float total = tid < 20 ? warp_sum[tid] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
+    }
+    if (tid == 0) {
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
+    }
+  }
+  __syncthreads();
+  const float inv = inverse;
+  P normalized;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    normalized.data[i] = __float2half_rn(
+        __fmul_rn(__fmul_rn(values[i], inv), weights[i] + 1.0f));
+  }
+  reinterpret_cast<P*>(output)[pack] = normalized;
+  if (k16_output != nullptr) {
+    const size_t packed_offset =
+        (static_cast<size_t>(tid >> 1) * gridDim.x + row) * 2 + (tid & 1);
+    reinterpret_cast<P*>(k16_output)[packed_offset] = normalized;
+  }
+  __stcg(reinterpret_cast<uint4*>(data + epoch * sizeof(P)) + pack,
+         *reinterpret_cast<const uint4*>(&empty));
+  __syncthreads();
+  if (tid == 0) meta->generation[row] = generation;
+}
+
+// Single-GPU (TP1) fast row-wise Residual Add + Gemma RMSNorm (640 threads,
+// 20-warp register reduction, optional K16 twin write).
+template <typename Weight>
+__global__ __launch_bounds__(640, 1) void sm70_local_row_gemma_rms_norm(
+    const half* __restrict__ input, const float* __restrict__ residual,
+    const Weight* __restrict__ weight, half* __restrict__ output,
+    half* __restrict__ k16_output, float* __restrict__ residual_out,
+    float epsilon) {
+  constexpr int Width = 5120;
+  using P = typename packed_t<half>::P;
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int pack = row * 640 + tid, column = tid * 8;
+  const P own = reinterpret_cast<const P*>(input)[pack];
+  const float4 ra = reinterpret_cast<const float4*>(residual)[pack * 2];
+  const float4 rb = reinterpret_cast<const float4*>(residual)[pack * 2 + 1];
+  float weights[8];
+  if constexpr (std::is_same_v<Weight, float>) {
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(weight + column));
+    const float4 w1 =
+        __ldg(reinterpret_cast<const float4*>(weight + column) + 1);
+    weights[0] = w0.x;
+    weights[1] = w0.y;
+    weights[2] = w0.z;
+    weights[3] = w0.w;
+    weights[4] = w1.x;
+    weights[5] = w1.y;
+    weights[6] = w1.z;
+    weights[7] = w1.w;
+  } else {
+    const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+    const P packed_weight = *reinterpret_cast<const P*>(&w_u4);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      weights[i] = __half2float(packed_weight.data[i]);
+  }
+  const float rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
+  float values[8];
+  float local_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __fadd_rn(__half2float(own.data[i]), rv[i]);
+    local_sq = __fadd_rn(local_sq, __fmul_rn(values[i], values[i]));
+  }
+  reinterpret_cast<float4*>(residual_out)[pack * 2] =
+      make_float4(values[0], values[1], values[2], values[3]);
+  reinterpret_cast<float4*>(residual_out)[pack * 2 + 1] =
+      make_float4(values[4], values[5], values[6], values[7]);
+
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sq =
+        __fadd_rn(local_sq, __shfl_down_sync(0xffffffffu, local_sq, offset));
+  }
+  __shared__ float warp_sum[20];
+  __shared__ float inverse;
+  if ((tid & 31) == 0) warp_sum[tid >> 5] = local_sq;
+  __syncthreads();
+  if (tid < 32) {
+    float total = tid < 20 ? warp_sum[tid] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
+    }
+    if (tid == 0) {
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
+    }
+  }
+  __syncthreads();
+  const float inv = inverse;
+  P normalized;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    normalized.data[i] = __float2half_rn(
+        __fmul_rn(__fmul_rn(values[i], inv), weights[i] + 1.0f));
   }
   reinterpret_cast<P*>(output)[pack] = normalized;
   if (k16_output != nullptr) {
@@ -2986,6 +3474,51 @@ class CustomAllreduce {
         return;
       }
     }
+    if constexpr (std::is_same_v<T, half>) {
+      // Push protocols copy directly from `input` into pre-registered push
+      // buffers without reading `ptrs`. Dispatch them BEFORE appending `input`
+      // to `graph_unreg_buffers_` so captured TP4/TP8 push allreduces do not
+      // export and permanently pin hundreds of bogus activation IPC handles.
+      const int packed_size = size / d;
+      const auto push_bytes = packed_size * sizeof(typename packed_t<T>::P);
+      if (sm70_tp4_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
+              nullptr &&
+          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
+          custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(policy_, push_bytes, true, true);
+        if (push_blocks > 0) {
+          if (push_bytes >= 512 * 1024) {
+            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize,
+                                                 true>
+                <<<push_blocks, sm70_tp4_push_allreduce_threads(push_bytes), 0,
+                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
+                             packed_size);
+          } else {
+            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
+                <<<push_blocks, sm70_tp4_push_allreduce_threads(push_bytes), 0,
+                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
+                             packed_size);
+          }
+          return;
+        }
+      }
+      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
+                                                  fully_connected_) &&
+          sm70_tp8_hierarchical_allreduce_size(push_bytes)) {
+        const int push_blocks =
+            sm70_tp8_hierarchical_push_blocks(policy_, push_bytes);
+        sm70_tp8_hierarchical_reduce_push<false>
+            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
+                sm70_tp8_hierarchical_push_buffers_, input, nullptr, output,
+                rank_, packed_size);
+        return;
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
@@ -3002,46 +3535,6 @@ class CustomAllreduce {
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
     if constexpr (std::is_same_v<T, half>) {
-      // The push protocol amortizes peer polling across captured collective
-      // chains. A lone eager call stays on the ordinary registered-buffer
-      // pull path.
-      if (sm70_tp4_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
-              nullptr &&
-          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          custom_allreduce_current_device_is_sm70()) {
-        const int push_blocks =
-            sm70_tp4_push_allreduce_blocks(policy_, bytes, true, true);
-        if (push_blocks > 0) {
-          if (bytes >= 512 * 1024) {
-            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize,
-                                                 true>
-                <<<push_blocks, sm70_tp4_push_allreduce_threads(bytes), 0,
-                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
-                             size);
-          } else {
-            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
-                <<<push_blocks, sm70_tp4_push_allreduce_threads(bytes), 0,
-                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
-                             size);
-          }
-          return;
-        }
-      }
-      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
-                                                  fully_connected_) &&
-          sm70_tp8_hierarchical_allreduce_size(bytes)) {
-        const int push_blocks =
-            sm70_tp8_hierarchical_push_blocks(policy_, bytes);
-        sm70_tp8_hierarchical_reduce_push<false>
-            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
-                sm70_tp8_hierarchical_push_buffers_, input, nullptr, output,
-                rank_, size);
-        return;
-      }
       if (sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
                                                   fully_connected_) &&
           sm70_tp8_hierarchical_allreduce_size(bytes)) {
@@ -3172,6 +3665,20 @@ class CustomAllreduce {
            fully_connected_ && sm70_tp4_push_buffers_registered_;
   }
 
+  bool sm70_direct_push_allowed() const {
+    const char* algo =
+        policy_.raw(CollectivePolicyField::custom_allreduce_algo);
+    if (world_size_ == 2) {
+      return algo == nullptr;
+    }
+    if (world_size_ == 4) {
+      if (algo == nullptr) return true;
+      return std::strcmp(algo, "1stage") == 0 ||
+             std::strcmp(algo, "oneshot") == 0;
+    }
+    return false;
+  }
+
   template <int ngpus, typename ResidualT, typename WeightT,
             bool EightWarpOrder = false>
   void sm70_allreduce_gemma_rms_norm(
@@ -3198,11 +3705,39 @@ class CustomAllreduce {
 
     if constexpr (ngpus == 2 && std::is_same_v<ResidualT, float>) {
       if (!benchmark_reference && sm70_tp2_push_norm_ready(num_tokens)) {
+        auto& mb = vllm::sm70::tp4_published_mailbox();
+        if (mb.pushed_active &&
+            (mb.world_size != 2 ||
+             mb.pushed_ptr != static_cast<const void*>(input) ||
+             mb.pushed_m != num_tokens)) {
+          TORCH_CHECK(false, "TP2 Direct-push mailbox mismatch: pushed_ptr=",
+                      mb.pushed_ptr, " input=", static_cast<const void*>(input),
+                      " pushed_m=", mb.pushed_m, " num_tokens=", num_tokens);
+        }
+        const bool producer_pushed =
+            mb.pushed_active && mb.world_size == 2 &&
+            mb.pushed_ptr == static_cast<const void*>(input) &&
+            mb.pushed_m == num_tokens;
+        mb.pushed_active = false;
         RankData tp2_norm_buffers{};
         for (int peer = 0; peer < 2; ++peer) {
           tp2_norm_buffers.ptrs[peer] =
               static_cast<const char*>(sm70_tp2_push_buffers_.ptrs[peer]) +
               kSm70Tp2NormOffset;
+        }
+        if (producer_pushed) {
+          if (rank_ == 0) {
+            sm70_tp2_row_recv_gemma_rms_norm<WeightT, 0>
+                <<<num_tokens, 640, 0, stream>>>(
+                    input, residual, weight, normalized_out, k16_out,
+                    residual_out, tp2_norm_buffers.ptrs[rank_], epsilon);
+          } else {
+            sm70_tp2_row_recv_gemma_rms_norm<WeightT, 1>
+                <<<num_tokens, 640, 0, stream>>>(
+                    input, residual, weight, normalized_out, k16_out,
+                    residual_out, tp2_norm_buffers.ptrs[rank_], epsilon);
+          }
+          return;
         }
         if (rank_ == 0) {
           sm70_tp2_row_push_allreduce_gemma_rms_norm<WeightT, 0>
@@ -3221,6 +3756,20 @@ class CustomAllreduce {
 
     if constexpr (ngpus == 4 && std::is_same_v<ResidualT, float>) {
       if (!benchmark_reference && sm70_push_norm_mtp_ready(num_tokens)) {
+        auto& mb = vllm::sm70::tp4_published_mailbox();
+        if (mb.pushed_active &&
+            (mb.world_size != 4 ||
+             mb.pushed_ptr != static_cast<const void*>(input) ||
+             mb.pushed_m != num_tokens)) {
+          TORCH_CHECK(false, "Direct-push mailbox mismatch: pushed_ptr=",
+                      mb.pushed_ptr, " input=", static_cast<const void*>(input),
+                      " pushed_m=", mb.pushed_m, " num_tokens=", num_tokens);
+        }
+        const bool producer_pushed =
+            mb.pushed_active && mb.world_size == 4 &&
+            mb.pushed_ptr == static_cast<const void*>(input) &&
+            mb.pushed_m == num_tokens;
+        mb.pushed_active = false;
         const char* algorithm =
             policy_.raw(CollectivePolicyField::custom_allreduce_algo);
         bool rotated_order =
@@ -3243,6 +3792,39 @@ class CustomAllreduce {
           mtp_buffers.ptrs[peer] =
               static_cast<const char*>(sm70_tp4_push_buffers_.ptrs[peer]) +
               kSm70MtpNormOffset;
+        }
+        TORCH_CHECK(
+            !(producer_pushed && rotated_order),
+            "TP4 DirectPush cannot fall back to rotated_order push allreduce "
+            "on the same mailbox");
+        if (producer_pushed && !rotated_order) {
+          switch (rank_) {
+            case 0:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 0>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 1:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 1>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 2:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 2>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 3:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 3>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+          }
+          return;
         }
         switch (rank_) {
           case 0:
@@ -3442,6 +4024,84 @@ class CustomAllreduce {
         return;
       }
     }
+    if constexpr (std::is_same_v<T, half>) {
+      // Dispatch TP4/TP8 sum2 push fastpaths BEFORE appending input_a/input_b
+      // to `graph_unreg_buffers_` (push kernels never read ptrs_a/ptrs_b).
+      const int packed_size = size / d;
+      const auto push_bytes = packed_size * sizeof(typename packed_t<T>::P);
+      const char* batch = policy_.raw(
+          CollectivePolicyField::sm70_tp4_push_allreduce_qwen38_batch);
+      const bool qwen38_batch =
+          (batch == nullptr || std::strcmp(batch, "1") == 0) &&
+          (push_bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
+           push_bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
+           push_bytes == kSm70Tp4PushAllreduceBytes ||
+           sm70_qwen4exp_verify_batch_bytes(push_bytes) ||
+           sm70_qwen4_h2048_bytes(push_bytes));
+      const char* batch_fastpath =
+          policy_.raw(CollectivePolicyField::sm70_qwen38_batch_fastpath);
+      const bool qwen38_m2 = push_bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
+                             batch_fastpath != nullptr &&
+                             std::strcmp(batch_fastpath, "1") == 0 &&
+                             (batch == nullptr || std::strcmp(batch, "1") == 0);
+      const char* mtp5 =
+          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_mtp5);
+      const bool qwen38_mtp5 =
+          (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0) &&
+          push_bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes;
+      const char* qwen4_exp_m1 =
+          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_sum2_m1);
+      const bool qwen4_exp_m1_enabled =
+          push_bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
+          (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
+
+      const char* sum2_push_any =
+          policy_.raw(CollectivePolicyField::sm70_tp4_sum2_push_any);
+      const char* small = policy_.raw(
+          CollectivePolicyField::sm70_tp4_push_allreduce_small_messages);
+      const bool generic_small =
+          sum2_push_any != nullptr && std::strcmp(sum2_push_any, "1") == 0 &&
+          small != nullptr && std::strcmp(small, "1") == 0 && push_bytes > 0 &&
+          push_bytes <= kSm70Tp4PushAllreduceM8Bytes && push_bytes % 16 == 0;
+
+      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
+                                                  fully_connected_) &&
+          sm70_tp8_hierarchical_allreduce_size(push_bytes)) {
+        const int push_blocks =
+            sm70_tp8_hierarchical_push_blocks(policy_, push_bytes);
+        sm70_tp8_hierarchical_reduce_push<true>
+            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
+                sm70_tp8_hierarchical_push_buffers_, input_a, input_b, output,
+                rank_, packed_size);
+        return;
+      }
+      if (sm70_tp4_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
+              nullptr &&
+          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
+          (generic_small || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
+           qwen4_exp_m1_enabled) &&
+          custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(policy_, push_bytes, generic_small);
+        if (push_blocks > 0) {
+          if (generic_small && !logged_sum2_generic_push_.exchange(true)) {
+            std::cerr << "V41 sum2 generic push active bytes=" << push_bytes
+                      << " blocks=" << push_blocks << " rank=" << rank_
+                      << std::endl;
+          }
+          sm70_cross_device_reduce_sum2_1stage_push<
+              kSm70Tp4PushAllreduceWorldSize>
+              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
+                  sm70_tp4_push_buffers_, input_a, input_b, output, rank_,
+                  packed_size);
+          return;
+        }
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs_a = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input_a);
@@ -3459,81 +4119,6 @@ class CustomAllreduce {
 
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
-    if constexpr (std::is_same_v<T, half>) {
-      const char* batch = policy_.raw(
-          CollectivePolicyField::sm70_tp4_push_allreduce_qwen38_batch);
-      const bool qwen38_batch =
-          (batch == nullptr || std::strcmp(batch, "1") == 0) &&
-          (bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
-           bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
-           bytes == kSm70Tp4PushAllreduceBytes ||
-           sm70_qwen4exp_verify_batch_bytes(bytes));
-      const char* batch_fastpath =
-          policy_.raw(CollectivePolicyField::sm70_qwen38_batch_fastpath);
-      const bool qwen38_m2 = bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
-                             batch_fastpath != nullptr &&
-                             std::strcmp(batch_fastpath, "1") == 0 &&
-                             (batch == nullptr || std::strcmp(batch, "1") == 0);
-      const char* mtp5 =
-          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_mtp5);
-      const bool qwen38_mtp5 =
-          (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0) &&
-          bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes;
-      const char* qwen4_exp_m1 =
-          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_sum2_m1);
-      const bool qwen4_exp_m1_enabled =
-          bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
-          (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
-
-      // Reuse ordinary TP4's bounded 16-byte admission. The opt-in is
-      // communicator-owned; unset/zero preserves sum2's existing selectors.
-      const char* sum2_push_any =
-          policy_.raw(CollectivePolicyField::sm70_tp4_sum2_push_any);
-      const char* small = policy_.raw(
-          CollectivePolicyField::sm70_tp4_push_allreduce_small_messages);
-      const bool generic_small =
-          sum2_push_any != nullptr && std::strcmp(sum2_push_any, "1") == 0 &&
-          small != nullptr && std::strcmp(small, "1") == 0 && bytes > 0 &&
-          bytes <= kSm70Tp4PushAllreduceM8Bytes && bytes % 16 == 0;
-
-      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
-                                                  fully_connected_) &&
-          sm70_tp8_hierarchical_allreduce_size(bytes)) {
-        const int push_blocks =
-            sm70_tp8_hierarchical_push_blocks(policy_, bytes);
-        sm70_tp8_hierarchical_reduce_push<true>
-            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
-                sm70_tp8_hierarchical_push_buffers_, input_a, input_b, output,
-                rank_, size);
-        return;
-      }
-      if (sm70_tp4_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
-              nullptr &&
-          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          (generic_small || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
-           qwen4_exp_m1_enabled) &&
-          custom_allreduce_current_device_is_sm70()) {
-        const int push_blocks =
-            sm70_tp4_push_allreduce_blocks(policy_, bytes, generic_small);
-        if (push_blocks > 0) {
-          if (generic_small && !logged_sum2_generic_push_.exchange(true)) {
-            std::cerr << "V41 sum2 generic push active bytes=" << bytes
-                      << " blocks=" << push_blocks << " rank=" << rank_
-                      << std::endl;
-          }
-          sm70_cross_device_reduce_sum2_1stage_push<
-              kSm70Tp4PushAllreduceWorldSize>
-              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
-                  sm70_tp4_push_buffers_, input_a, input_b, output, rank_,
-                  size);
-          return;
-        }
-      }
-    }
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
     const char* env_algo =

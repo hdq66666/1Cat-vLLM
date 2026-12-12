@@ -65,8 +65,11 @@ def select_original_prefill_threads(
         and beta.dtype == torch.float32
         and q.shape[0] == 1
         and 1024 <= q.shape[1] <= 32768
-        and q.shape[2:] == (4, 128)
-        and v.shape[2:] == (12, 128)
+        and q.shape[3] == 128
+        and v.shape[3] == 128
+        and q.shape[2] >= 4
+        and q.shape[2] % 4 == 0
+        and v.shape[2] in (2 * q.shape[2], 3 * q.shape[2])
         and current_platform.is_device_capability(70)
         else 128
     )
@@ -189,16 +192,24 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 "emit raw g for best performance."
             )
             g_arg = torch.log(g_arg)
+        h_k = int(q_arg.shape[2]) if q_arg.ndim == 4 else 0
+        h_v = int(v_arg.shape[2]) if v_arg.ndim == 4 else 0
         use_fn_custom_gdn = (
             os.getenv("FN_DISABLE_CUSTOM_GDN", "0") != "1"
             and has_sm70_flashnext_prefill_ops()
             and current_platform.is_device_capability(70)
-            and chunk_offsets is None
+            and (not inplace_final_state or state_contiguous)
             and q_arg.shape[0] == 1
-            and q_arg.shape[1] >= 256
-            and q_arg.shape[2:] == (4, 128)
+            and q_arg.shape[1] >= 1
+            and q_arg.ndim == 4
+            and v_arg.ndim == 4
+            and q_arg.shape[3] == 128
+            and v_arg.shape[3] == 128
+            and h_k >= 1
+            and h_v >= h_k
+            and h_v % h_k == 0
             and k_arg.shape == q_arg.shape
-            and v_arg.shape == (1, q_arg.shape[1], 12, 128)
+            and v_arg.shape == (1, q_arg.shape[1], h_v, 128)
             and q_arg.dtype == k_arg.dtype == v_arg.dtype == torch.float16
             and g_arg.dtype == torch.float32
             and beta_arg.dtype in (torch.float16, torch.float32)
@@ -214,20 +225,39 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 else chunk_indices.to(cu_arg.dtype).contiguous()
             )
             t_len = int(q_arg.shape[1])
-            a_bar_buf = torch.empty(
-                (1, t_len, 12, 64), dtype=torch.float16, device=q_arg.device
-            )
-            p_buf = torch.empty(
-                (1, t_len, 12, 64), dtype=torch.float16, device=q_arg.device
-            )
-            g_cs_buf = torch.empty_like(g_arg)
+            ws_cache = getattr(flashqla_sm70_chunk_gated_delta_rule, "_fn_ws", None)
+            if ws_cache is None:
+                ws_cache = {}
+                flashqla_sm70_chunk_gated_delta_rule._fn_ws = ws_cache  # type: ignore[attr-defined]
+            dev_idx = q_arg.device.index or 0
+            ws_key = (dev_idx, h_v)
+            ent = ws_cache.get(ws_key)
+            if ent is None or ent[0] < t_len:
+                cap = max(t_len, 4096)
+                ent = (
+                    cap,
+                    torch.empty(
+                        (1, cap, h_v, 64), dtype=torch.float16, device=q_arg.device
+                    ),
+                    torch.empty(
+                        (1, cap, h_v, 64), dtype=torch.float16, device=q_arg.device
+                    ),
+                    torch.empty(
+                        (1, cap, h_v), dtype=torch.float32, device=q_arg.device
+                    ),
+                )
+                ws_cache[ws_key] = ent
+            a_bar_buf = ent[1][:, :t_len]
+            p_buf = ent[2][:, :t_len]
+            g_cs_buf = ent[3][:, :t_len]
             out = torch.empty_like(v_arg) if output is None else output
             need_store = bool(output_final_state or inplace_final_state)
+            real_batch = cu_arg.numel() - 1
             final_state = (
                 None
                 if (inplace_final_state or not output_final_state)
                 else torch.empty(
-                    (cu_arg.numel() - 1, 12, 128, 128),
+                    (real_batch, h_v, 128, 128),
                     dtype=torch.float32,
                     device=q_arg.device,
                 )
@@ -242,23 +272,26 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 if has_initial_state is not None
                 else None
             )
+
             if os.getenv("FN_DISABLE_FUSED_KKT", "0") == "1":
-                from flash_qla.ops.gated_delta_rule.chunk import _load_hopper_backend
+                from flash_qla.ops.gated_delta_rule.chunk import (
+                    _load_hopper_backend,
+                )
 
                 chunk_local_cumsum, _, _, _, _, kkt_solve, _ = _load_hopper_backend()
-                g_cs_buf = chunk_local_cumsum(
+                g_cs_local = chunk_local_cumsum(
                     g_arg, chunk_size=64, cu_seqlens=cu_arg, chunk_indices=ci_arg
                 )
-                a_bar_buf = kkt_solve(
+                a_bar_local = kkt_solve(
                     k=k_arg, b=beta_arg, cu_seqlens=cu_arg, chunk_indices=ci_arg
                 )
                 torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_sm70(
                     q_arg,
                     k_arg,
                     v_arg,
-                    a_bar_buf,
+                    a_bar_local,
                     p_buf,
-                    g_cs_buf,
+                    g_cs_local,
                     beta_arg,
                     state_arg,
                     cu_arg,
@@ -297,7 +330,10 @@ def flashqla_sm70_chunk_gated_delta_rule(
                     need_store,
                 )
             log_runtime_route_once(
-                "Using native SM70 80-CTA HMMA GDN chunk prefill path."
+                "Using native SM70 HMMA GDN chunk prefill path "
+                "(H_k=%d, H_v=%d, single-pass).",
+                h_k,
+                h_v,
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(

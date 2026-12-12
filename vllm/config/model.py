@@ -1049,6 +1049,7 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
+                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1522,14 +1523,17 @@ class ModelConfig:
             if base_defaults is not None
             else self.get_diff_sampling_param()
         )
-        if thinking_enabled is None or self.generation_config == "vllm":
+        if thinking_enabled is None or self.generation_config != "auto":
             return params
         profile = get_dynamic_thinking_sampling_preset(
             self, thinking_enabled=thinking_enabled
         )
         if profile is None:
             return params
-        params.update(profile)
+        ckpt_config = self.try_get_generation_config()
+        for key, val in profile.items():
+            if key not in ckpt_config:
+                params[key] = val
         for key, val in self.override_generation_config.items():
             if val is not None:
                 if key == "max_new_tokens":
