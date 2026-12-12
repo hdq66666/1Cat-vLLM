@@ -224,6 +224,13 @@ def _patch(owner, name, value):
     return lambda block, cfg, monkeypatch: monkeypatch.setattr(owner, name, value)
 
 
+def _allow_fp16_accumulation(*unused):
+    # cuBLASModule serves this flag through __getattr__/__setattr__, so
+    # monkeypatch.setattr would record it as absent and delete it on undo.
+    # ``restore_precision`` puts the earlier value back.
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+
+
 def _without_ops(*names):
     return lambda block, cfg, monkeypatch: install_ops(monkeypatch, [], missing=names)
 
@@ -243,9 +250,7 @@ ENGINE_WIDE = {
     "batch_runtime_contract": _patch(
         gemv, "_batch_runtime_contract", lambda cfg=None: False
     ),
-    "fp16_accumulation_enabled": _patch(
-        torch.backends.cuda.matmul, "allow_fp16_accumulation", True
-    ),
+    "fp16_accumulation_enabled": _allow_fp16_accumulation,
     "router_exact_topk_disabled": _set(
         "cfg.kernel_config.sm70_moe.routing.value", lambda field: False
     ),
@@ -628,7 +633,7 @@ def _strided_input(monkeypatch, x):
 
 
 def _fp16_accumulation(monkeypatch, x):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    _allow_fp16_accumulation()
     return x
 
 

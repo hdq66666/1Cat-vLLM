@@ -70,12 +70,21 @@ def _ordinal(tensor):
 @pytest.fixture(autouse=True)
 def production_precision(monkeypatch):
     # The loader requires FP32 accumulation and reductions for this model.
+    # cuBLASModule serves these flags through __getattr__/__setattr__, so
+    # monkeypatch.setattr would record them as absent and delete them on undo.
     backend = torch.backends.cuda.matmul
-    monkeypatch.setattr(backend, "allow_fp16_reduced_precision_reduction", False)
-    monkeypatch.setattr(backend, "allow_fp16_accumulation", False)
+    names = (
+        "allow_fp16_reduced_precision_reduction",
+        "allow_fp16_accumulation",
+    )
+    before = [getattr(backend, name) for name in names]
+    for name in names:
+        setattr(backend, name, False)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     envs.disable_envs_cache()
     yield
+    for name, value in zip(names, before):
+        setattr(backend, name, value)
     envs.disable_envs_cache()
 
 
