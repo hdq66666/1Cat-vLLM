@@ -272,9 +272,12 @@ def _profile_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CUDA_DEVICE_ORDER",
         "VLLM_USE_SPINLOOP_EXT",
         "VLLM_WORKER_MULTIPROC_METHOD",
-        "VLLM_PLE_DISK_OFFLOAD",
-        "VLLM_USE_SIMPLE_KV_OFFLOAD",
     ):
+        # setenv first: monkeypatch only restores what it has recorded, and
+        # deleting a variable that is not set records nothing.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    for name in ("VLLM_PLE_DISK_OFFLOAD", "VLLM_USE_SIMPLE_KV_OFFLOAD"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(
         "vllm.sm70_profiles.auto_profile._cpu_supports_mwaitx", lambda: False
