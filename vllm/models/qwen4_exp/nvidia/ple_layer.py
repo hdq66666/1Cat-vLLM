@@ -3386,6 +3386,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         table = getattr(ple_emb, "ngram_embedding", None)
         if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
             return False
+        if _ple_prefetch_storage(table) is None:
+            # No prefetch gather reads this table's rows (packed GGUF, or an
+            # unquantized dtype other than FP16): keep the synchronous lookup.
+            return False
         if getattr(ple_emb, "_is_cpu_offloaded", False):
             return bool(
                 (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
@@ -4319,6 +4323,106 @@ direct_register_custom_op(
 _PLE_PREFETCH_MAX_TOKENS = 64
 
 
+def _ple_prefetch_storage(table: object) -> str | None:
+    """Row format the async pinned-host prefetch can gather from ``table``.
+
+    "fp8": E4M3 bytes with the global checkpoint scale. "raw": unquantized
+    FP16 rows, emitted as stored. None for everything else, so the prefetch
+    declines and the synchronous lookup runs: a packed GGUF table subclasses
+    the pinned-host embedding but holds codebook bytes and no storage flag,
+    and an unquantized BF16/FP32 table is not what the FP16 prefetch buffer
+    carries. A table has to state its storage; it is never inferred from a
+    missing scale.
+    """
+    if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
+        return None
+    is_fp8 = getattr(table, "_is_fp8_storage", None)
+    scale = getattr(table, "weight_scale", None)
+    if (
+        is_fp8 is True
+        and scale is not None
+        and table._meta_weight_dtype == torch.float8_e4m3fn
+    ):
+        return "fp8"
+    if (
+        is_fp8 is False
+        and scale is None
+        and table._meta_weight_dtype == torch.float16
+        and table._output_dtype == torch.float16
+    ):
+        return "raw"
+    return None
+
+
+def _ple_prefetch_admission(table: object) -> str | None:
+    """Storage of a table the async prefetch may gather now, else None.
+
+    Besides a storage a prefetch gather reads, the whole table has to sit in
+    pinned host memory (no device rows, no disk tier) and emit FP16.
+    """
+    storage = _ple_prefetch_storage(table)
+    if (
+        storage is None
+        or not isinstance(table, Qwen4ExpPinnedHostEmbedding)
+        or table._disk_rows != 0
+        or table._host_rows == 0
+        or table._device_rows != 0
+        or table._output_dtype != torch.float16
+    ):
+        return None
+    return storage
+
+
+def _ple_prefetch_gather_rows(
+    storage: str,
+    table: Qwen4ExpPinnedHostEmbedding,
+    host_ptr: int,
+    flat_ids: torch.Tensor,
+    flat_mask: torch.Tensor | None,
+    out_flat: torch.Tensor,
+) -> bool:
+    """Gather the prefetched rows with the kernel for the table's storage.
+
+    Returns True when the gather already zeroed the rows other ranks own.
+    """
+    if storage == "raw":
+        # The synchronous lookup's own gather (_gather_rows): same function,
+        # kernel and constants, so these are the rows it would have returned.
+        qwen4_exp_ple_pinned_gather_raw(
+            flat_ids, out_flat, table.layer_name, True, table.embedding_dim
+        )
+        return False
+    if storage != "fp8":
+        raise NotImplementedError(
+            f"Qwen4Exp PLE prefetch has no gather for {storage!r} storage"
+        )
+    if (
+        hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
+        and table.embedding_dim % 16 == 0
+        and 128 % (table.embedding_dim // 16) == 0
+        and int(host_ptr) % 16 == 0
+    ):
+        torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
+            int(host_ptr),
+            flat_ids,
+            flat_mask,
+            table.weight_scale,
+            out_flat,
+        )
+        return True
+    block_d = triton.next_power_of_2(table.embedding_dim)
+    _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
+        host_ptr,
+        flat_ids,
+        table.weight_scale,
+        out_flat,
+        embedding_dim=table.embedding_dim,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return False
+
+
 def _ensure_ple_prefetch_state(
     layer: Qwen4ExpPLELayer, device: torch.device, emb_dim: int, dtype: torch.dtype
 ):
@@ -4362,13 +4466,8 @@ def qwen4_exp_ple_prefetch_start(
         return token
     ple_emb = layer.ple_embedding
     table = getattr(ple_emb, "ngram_embedding", None)
-    if (
-        not isinstance(table, Qwen4ExpPinnedHostEmbedding)
-        or table._disk_rows != 0
-        or table._host_rows == 0
-        or table._device_rows != 0
-        or table._output_dtype != torch.float16
-    ):
+    storage = _ple_prefetch_admission(table)
+    if storage is None or not isinstance(table, Qwen4ExpPinnedHostEmbedding):
         return token
     # Skip if offload worker owns this forward (non-decode-graph prefill or cascade).
     if getattr(ple_emb, "_is_cpu_offloaded", False):
@@ -4419,38 +4518,18 @@ def qwen4_exp_ple_prefetch_start(
         flat_mask = (
             input_mask.reshape(-1).contiguous() if input_mask is not None else None
         )
-        if (
-            hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
-            and table.embedding_dim % 16 == 0
-            and 128 % (table.embedding_dim // 16) == 0
-            and int(host_ptr) % 16 == 0
-        ):
-            torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
-                int(host_ptr),
-                flat_ids,
-                flat_mask,
-                table.weight_scale,
-                out_flat,
+        masked = _ple_prefetch_gather_rows(
+            storage, table, host_ptr, flat_ids, flat_mask, out_flat
+        )
+        if input_mask is not None and not masked:
+            out_slice.view(m, ple_emb.ngram_heads, table.embedding_dim).masked_fill_(
+                input_mask.unsqueeze(-1), 0
             )
-        else:
-            block_d = triton.next_power_of_2(table.embedding_dim)
-            _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
-                host_ptr,
-                flat_ids,
-                table.weight_scale,
-                out_flat,
-                embedding_dim=table.embedding_dim,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            if input_mask is not None:
-                out_slice.view(
-                    m, ple_emb.ngram_heads, table.embedding_dim
-                ).masked_fill_(input_mask.unsqueeze(-1), 0)
         state["ev_done"].record(aux_stream)
     state["active"] = True
     logger.info_once(
-        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled."
+        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled (%s rows).",
+        storage,
     )
     return token
 
